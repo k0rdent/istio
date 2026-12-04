@@ -22,6 +22,13 @@ This architecture ensures automatic mesh connectivity, consistent CA hierarchy, 
 
 * k0rdent-istio — deploys the full Istio system and manages mesh connectivity. It can be installed on both management and remote clusters and is automatically applied by the MultiClusterService to any cluster labeled `k0rdent.mirantis.com/istio-role: member`.
 
+## Documentation
+
+* [Istio Mesh Isolation](./docs/istio-mesh.md)
+* [CA Lifetimes, Root Rollover, and Recovery](./docs/ca-rotation.md)
+* [Example Deployment](./docs/example.md)
+* [Development Guide](./docs/dev.md)
+
 ## CONTRIBUTION
 
 * Follow the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) specification

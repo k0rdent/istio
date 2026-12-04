@@ -51,6 +51,7 @@ type ClusterDeploymentReconciler struct {
 	RemoteSecretManager            *remotesecret.RemoteSecretManager
 	IstioCertManager               *cert.CertManager
 	RemoteSecretPropagationManager *multicluster.RemoteSecretPropagationManager
+	CARotationManager              *CARotationManager
 }
 
 // +kubebuilder:rbac:groups=k0rdent.mirantis.com,resources=clusterdeployments,verbs=get;list;watch;create;update;patch;delete
@@ -179,6 +180,8 @@ func (r *ClusterDeploymentReconciler) tryCreateResources(ctx context.Context, re
 		)
 		return ctrl.Result{}, err
 	}
+
+	r.CARotationManager.Trigger()
 
 	return ctrl.Result{}, nil
 }

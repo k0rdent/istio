@@ -23,9 +23,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// SpecHashAnnotation stores a hash of the desired MultiClusterService spec, so that
-// changes to the desired state (e.g. the mesh label) trigger an update.
-const SpecHashAnnotation = "k0rdent.mirantis.com/istio-spec-hash"
+const (
+	// SpecHashAnnotation stores a hash of the desired MultiClusterService spec and secret revisions,
+	// so changes to mesh membership or CA material trigger an update.
+	SpecHashAnnotation       = "k0rdent.mirantis.com/istio-spec-hash"
+	RootBundleHashAnnotation = "k0rdent.mirantis.com/istio-root-bundle-hash"
+	CASecretHashAnnotation   = "k0rdent.mirantis.com/istio-ca-secret-hash"
+	RootBundleSecretName     = istio.RootBundleSecretName
+)
 
 type RemoteSecretPropagationManager struct {
 	client client.Client
@@ -102,7 +107,10 @@ func (m *RemoteSecretPropagationManager) TryDelete(ctx context.Context, req ctrl
 }
 
 func (m *RemoteSecretPropagationManager) updateMultiClusterService(ctx context.Context, cd *kcmv1beta1.ClusterDeployment, oldMCS *kcmv1beta1.MultiClusterService) error {
-	newMCS := m.generateMultiClusterService(cd)
+	newMCS, err := m.desiredMultiClusterService(ctx, cd)
+	if err != nil {
+		return err
+	}
 
 	if labels.IstioVersion(newMCS.Labels) == labels.IstioVersion(oldMCS.Labels) &&
 		newMCS.Annotations[SpecHashAnnotation] == oldMCS.Annotations[SpecHashAnnotation] {
@@ -115,6 +123,8 @@ func (m *RemoteSecretPropagationManager) updateMultiClusterService(ctx context.C
 		oldMCS.Annotations = map[string]string{}
 	}
 	oldMCS.Annotations[SpecHashAnnotation] = newMCS.Annotations[SpecHashAnnotation]
+	oldMCS.Annotations[RootBundleHashAnnotation] = newMCS.Annotations[RootBundleHashAnnotation]
+	oldMCS.Annotations[CASecretHashAnnotation] = newMCS.Annotations[CASecretHashAnnotation]
 
 	obj, err := toUnstructured(oldMCS)
 	if err != nil {
@@ -142,7 +152,10 @@ func (m *RemoteSecretPropagationManager) getMultiClusterService(ctx context.Cont
 }
 
 func (m *RemoteSecretPropagationManager) createMultiClusterService(ctx context.Context, cd *kcmv1beta1.ClusterDeployment) error {
-	mcs := m.generateMultiClusterService(cd)
+	mcs, err := m.desiredMultiClusterService(ctx, cd)
+	if err != nil {
+		return err
+	}
 	obj, err := toUnstructured(mcs)
 	if err != nil {
 		return err
@@ -163,6 +176,8 @@ func (m *RemoteSecretPropagationManager) generateMultiClusterService(cd *kcmv1be
 	}
 	caSecretName := cert.GetCASecretName(cd.Name, cd.Namespace)
 	caValuesYAML := utils.MustScopedCAPropagationServiceValuesYAML(caIdentifier, cd.Namespace, cd.Name)
+	rootBundleIdentifier := "RootBundleData"
+	rootBundleValuesYAML := utils.MustPropagationServiceValuesYAML(rootBundleIdentifier)
 
 	mcs := &kcmv1beta1.MultiClusterService{
 		ObjectMeta: metav1.ObjectMeta{
@@ -197,7 +212,14 @@ func (m *RemoteSecretPropagationManager) generateMultiClusterService(cd *kcmv1be
 						Template:  istio.ServiceTemplateName("propagation"),
 						Values:    caValuesYAML,
 					},
+					{
+						Name:      RootBundleSecretName,
+						Namespace: istio.IstioSystemNamespace,
+						Template:  istio.ServiceTemplateName("propagation"),
+						Values:    rootBundleValuesYAML,
+					},
 				},
+				Reload: true,
 				// Refs are required so template rendering fails fast if source
 				// management secrets are missing.
 				TemplateResourceRefs: []addoncontrollerv1beta1.TemplateResourceRef{
@@ -219,6 +241,15 @@ func (m *RemoteSecretPropagationManager) generateMultiClusterService(cd *kcmv1be
 							Namespace:  istio.IstioSystemNamespace,
 						},
 					},
+					{
+						Identifier: rootBundleIdentifier,
+						Resource: corev1.ObjectReference{
+							APIVersion: "v1",
+							Kind:       "Secret",
+							Name:       RootBundleSecretName,
+							Namespace:  istio.IstioSystemNamespace,
+						},
+					},
 				},
 			},
 		},
@@ -236,11 +267,89 @@ func (m *RemoteSecretPropagationManager) generateMultiClusterService(cd *kcmv1be
 		}
 	}
 
-	mcs.Annotations = map[string]string{
-		SpecHashAnnotation: specHash(&mcs.Spec),
-	}
+	mcs.Annotations = make(map[string]string, 3)
 
 	return mcs
+}
+
+func (m *RemoteSecretPropagationManager) desiredMultiClusterService(ctx context.Context, cd *kcmv1beta1.ClusterDeployment) (*kcmv1beta1.MultiClusterService, error) {
+	mcs := m.generateMultiClusterService(cd)
+
+	rootPEM, err := m.readRequiredSecretKey(ctx, RootBundleSecretName, istio.RootCertPEMKey, "root trust bundle")
+	if err != nil {
+		return nil, err
+	}
+	caPEM, err := m.readRequiredSecretKey(ctx, cert.GetCASecretName(cd.Name, cd.Namespace), corev1.TLSCertKey, "cluster CA")
+	if err != nil {
+		return nil, err
+	}
+
+	mcs.Annotations[RootBundleHashAnnotation] = hash.SHA256Hex(rootPEM)
+	mcs.Annotations[CASecretHashAnnotation] = hash.SHA256Hex(caPEM)
+
+	specData, err := json.Marshal(mcs.Spec)
+	if err != nil {
+		return nil, fmt.Errorf("failed to hash MultiClusterService spec: %w", err)
+	}
+	mcs.Annotations[SpecHashAnnotation] = computeRevisionHash(specData, rootPEM, caPEM)
+	return mcs, nil
+}
+
+func (m *RemoteSecretPropagationManager) readRequiredSecretKey(ctx context.Context, secretName, dataKey, description string) ([]byte, error) {
+	secret := new(corev1.Secret)
+	if err := m.client.Get(ctx, types.NamespacedName{
+		Name:      secretName,
+		Namespace: istio.IstioSystemNamespace,
+	}, secret); err != nil {
+		return nil, fmt.Errorf("failed to get %s Secret: %w", description, err)
+	}
+	value := secret.Data[dataKey]
+	if len(value) == 0 {
+		return nil, fmt.Errorf("%s Secret %q has no %s data", description, secretName, dataKey)
+	}
+	return value, nil
+}
+
+func computeRevisionHash(parts ...[]byte) string {
+	var buf []byte
+	for i, part := range parts {
+		if i > 0 {
+			buf = append(buf, 0)
+		}
+		buf = append(buf, part...)
+	}
+	return hash.SHA256Hex(buf)
+}
+
+// IsDeployed reports whether the current MCS generation has completed on the
+// target cluster with the requested root bundle and CA Secret revisions.
+func (m *RemoteSecretPropagationManager) IsDeployed(ctx context.Context, cd *kcmv1beta1.ClusterDeployment, rootBundleHash string) (bool, error) {
+	mcs, err := m.getMultiClusterService(ctx, cd.Name, cd.Namespace)
+	if err != nil {
+		return false, err
+	}
+	if mcs == nil || mcs.Status.ObservedGeneration < mcs.Generation ||
+		mcs.Annotations[RootBundleHashAnnotation] != rootBundleHash {
+		return false, nil
+	}
+
+	caPEM, err := m.readRequiredSecretKey(ctx, cert.GetCASecretName(cd.Name, cd.Namespace), corev1.TLSCertKey, "cluster CA")
+	if err != nil {
+		return false, err
+	}
+	if mcs.Annotations[CASecretHashAnnotation] != hash.SHA256Hex(caPEM) {
+		return false, nil
+	}
+
+	for _, cluster := range mcs.Status.MatchingClusters {
+		if cluster.ObjectReference != nil &&
+			cluster.Name == cd.Name &&
+			cluster.Namespace == cd.Namespace &&
+			cluster.Deployed {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // tryDeleteDeprecatedPropagationMCS attempts to delete the MultiClusterService created by older versions of the operator for secret propagation,
@@ -258,14 +367,6 @@ func (m *RemoteSecretPropagationManager) tryDeleteDeprecatedPropagationMCS(ctx c
 	}
 
 	return m.client.Delete(ctx, mcs)
-}
-
-func specHash(spec *kcmv1beta1.MultiClusterServiceSpec) string {
-	data, err := json.Marshal(spec)
-	if err != nil {
-		return ""
-	}
-	return hash.Fnv32a(string(data))
 }
 
 func (m *RemoteSecretPropagationManager) sendMissingMeshLabelEvent(cd *kcmv1beta1.ClusterDeployment) {

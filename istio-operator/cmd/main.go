@@ -68,14 +68,20 @@ func init() {
 }
 
 func main() {
+	certificateSettings := cert.DefaultCertificateSettings()
+
 	var (
 		managementClusterName      string
 		managementClusterAPIServer string
 		metricsAddr                string
 		probeAddr                  string
+		intermediateDuration       = certificateSettings.IntermediateDuration
+		intermediateRenewBefore    = certificateSettings.IntermediateRenewBefore
+		maximumLeafDuration        = certificateSettings.MaximumLeafDuration
 		enableLeaderElection       bool
 		secureMetrics              bool
 		enableHTTP2                bool
+		rootCAManaged              = true
 		tlsOpts                    []func(*tls.Config)
 	)
 
@@ -93,6 +99,14 @@ func main() {
 	flag.StringVar(&managementClusterAPIServer, "management-cluster-api-server", env.GetManagementClusterAPIServer(),
 		"Externally accessible URL of the management cluster API server (e.g. https://1.2.3.4:6443). "+
 			"Required when running in-cluster so that Istiod on member clusters can reach the management API server.")
+	flag.DurationVar(&intermediateDuration, "intermediate-ca-duration", intermediateDuration,
+		"Lifetime of operator-managed intermediate CA certificates.")
+	flag.DurationVar(&intermediateRenewBefore, "intermediate-ca-renew-before", intermediateRenewBefore,
+		"How long before expiry operator-managed intermediate CA certificates should renew.")
+	flag.DurationVar(&maximumLeafDuration, "maximum-leaf-certificate-duration", maximumLeafDuration,
+		"Maximum lifetime of workload and Istiod certificates.")
+	flag.BoolVar(&rootCAManaged, "root-ca-managed", rootCAManaged,
+		"Whether this chart manages and rotates the Istio root CA.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -108,6 +122,14 @@ func main() {
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+
+	certificateSettings.IntermediateDuration = intermediateDuration
+	certificateSettings.IntermediateRenewBefore = intermediateRenewBefore
+	certificateSettings.MaximumLeafDuration = maximumLeafDuration
+	if err := certificateSettings.Validate(); err != nil {
+		setupLog.Error(err, "invalid intermediate CA certificate settings")
+		os.Exit(1)
+	}
 
 	kubeClient, err := k8s.NewClient()
 	if err != nil {
@@ -193,13 +215,24 @@ func main() {
 	}
 
 	record.InitFromRecorder(mgr.GetEventRecorder("istio-operator"))
+	istioCertManager := cert.NewWithSettings(mgr.GetClient(), certificateSettings)
+	remoteSecretPropagationManager := multicluster.New(mgr.GetClient())
+	caRotationManager := controller.NewCARotationManager(
+		mgr.GetClient(),
+		istioCertManager,
+		remoteSecretPropagationManager,
+		certificateSettings.MaximumLeafDuration,
+		managementClusterName,
+		env.IsSelfManagementEnabled(),
+	).WithRootCAManaged(rootCAManaged)
 
 	if err = (&controller.ClusterDeploymentReconciler{
 		Client:                         mgr.GetClient(),
 		Scheme:                         mgr.GetScheme(),
-		IstioCertManager:               cert.New(mgr.GetClient()),
+		IstioCertManager:               istioCertManager,
 		RemoteSecretManager:            remotesecret.New(mgr.GetClient()),
-		RemoteSecretPropagationManager: multicluster.New(mgr.GetClient()),
+		RemoteSecretPropagationManager: remoteSecretPropagationManager,
+		CARotationManager:              caRotationManager,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ClusterDeployment")
 		os.Exit(1)
@@ -221,8 +254,8 @@ func main() {
 		if err := mgr.Add(&controller.SelfManagementReconciler{
 			LocalKubeClient:                kubeClient,
 			RemoteSecretManager:            remotesecret.New(mgr.GetClient()),
-			IstioCertManager:               cert.New(mgr.GetClient()),
-			RemoteSecretPropagationManager: multicluster.New(mgr.GetClient()),
+			IstioCertManager:               istioCertManager,
+			RemoteSecretPropagationManager: remoteSecretPropagationManager,
 			ManagementClusterName:          managementClusterName,
 			ManagementClusterAPIServer:     managementClusterAPIServer,
 			ManagementClusterMesh:          env.GetManagementClusterIstioMesh(),
@@ -231,6 +264,11 @@ func main() {
 			setupLog.Error(err, "unable to add self-management runnable")
 			os.Exit(1)
 		}
+	}
+
+	if err := mgr.Add(caRotationManager); err != nil {
+		setupLog.Error(err, "unable to add Istio CA rotation manager")
+		os.Exit(1)
 	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
