@@ -1,6 +1,13 @@
 {{- $csrIssuerName := index $.Values "cert-manager-istio-csr" "app" "certmanager" "issuer" "name" }}
 {{- $suffix := replace "istio-ca-issuer-" "" $csrIssuerName }}
 {{- $clusterID := index $.Values "cert-manager-istio-csr" "app" "server" "clusterID" }}
+{{- $intermediateDuration := int .Values.intermediateCA.durationHours }}
+{{- $intermediateRenewBefore := int .Values.intermediateCA.renewBeforeHours }}
+{{- if or .Values.intermediateCA.certificate .Values.operator.enabled }}
+{{- if or (le $intermediateDuration 0) (le $intermediateRenewBefore 0) (ge $intermediateRenewBefore $intermediateDuration) }}
+  {{- fail "intermediateCA.durationHours and intermediateCA.renewBeforeHours must be positive, and renewBeforeHours must be less than durationHours" }}
+{{- end }}
+{{- end }}
 {{- if .Values.intermediateCA.certificate }}
 ---
 apiVersion: cert-manager.io/v1
@@ -11,6 +18,8 @@ metadata:
 spec:
   isCA: true
   commonName: {{ $clusterID }} CA
+  duration: {{ printf "%dh" $intermediateDuration }}
+  renewBefore: {{ printf "%dh" $intermediateRenewBefore }}
   subject:
     organizations:
       - Istio
@@ -18,6 +27,7 @@ spec:
   privateKey:
     algorithm: ECDSA
     size: 256
+    rotationPolicy: Always
   issuerRef:
     name: {{ $.Chart.Name }}-root
     kind: Issuer

@@ -1,0 +1,712 @@
+package controller
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"strings"
+	"testing"
+	"time"
+
+	kcmv1beta1 "github.com/K0rdent/kcm/api/v1beta1"
+	cmapiutil "github.com/cert-manager/cert-manager/pkg/api/util"
+	cmv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	cmmetav1 "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
+	"github.com/k0rdent/istio/istio-operator/internal/controller/istio"
+	"github.com/k0rdent/istio/istio-operator/internal/controller/istio/cert"
+	"github.com/k0rdent/istio/istio-operator/internal/controller/istio/multicluster"
+	"github.com/k0rdent/istio/istio-operator/internal/controller/record"
+	"github.com/k0rdent/istio/istio-operator/internal/labels"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	k8sscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+const (
+	testIstioSystemNamespace = "istio-system"
+	testIstioReleaseName     = "test-istio"
+	pemCertificateType       = "CERTIFICATE"
+)
+
+func TestEnsureTrustBundlePreservesPreviousRootAndDeterministicOrder(t *testing.T) {
+	setupCARotationTestGlobals()
+
+	now := time.Now()
+	oldRoot, oldRootPEM, oldRootKey := testCA(t, now.Add(-time.Hour), now.Add(24*time.Hour), nil, nil)
+	currentRoot, currentRootPEM, _ := testCA(t, now.Add(-time.Hour), now.Add(365*24*time.Hour), nil, nil)
+	_, oldIntermediatePEM, _ := testCA(t, now.Add(-time.Minute), now.Add(12*time.Hour), oldRoot, oldRootKey)
+
+	rootSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: istio.RootCASecretName(), Namespace: istio.IstioSystemNamespace},
+		Data:       map[string][]byte{corev1.TLSCertKey: currentRootPEM},
+	}
+	oldIntermediateSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "member-ca", Namespace: istio.IstioSystemNamespace},
+		Data: map[string][]byte{
+			corev1.TLSCertKey: oldIntermediatePEM,
+			istio.CACertKey:   oldRootPEM,
+		},
+	}
+	oldIntermediateCert := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{Name: "member-ca-certificate", Namespace: istio.IstioSystemNamespace},
+		Spec: cmv1.CertificateSpec{
+			IsCA:       true,
+			SecretName: oldIntermediateSecret.Name,
+			IssuerRef:  cmmetav1.ObjectReference{Name: istio.RootCAIssuerName()},
+		},
+	}
+
+	k8sClient := newCARotationTestClient(t, rootSecret, oldIntermediateSecret, oldIntermediateCert)
+	manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false)
+
+	bundle1, err := manager.ensureTrustBundle(t.Context(), currentRoot, currentRoot, nil, now)
+	if err != nil {
+		t.Fatalf("first trust bundle reconciliation failed: %v", err)
+	}
+	if !cert.ContainsAllRoots(bundle1.roots, []*x509.Certificate{oldRoot, currentRoot}) {
+		t.Fatal("initial bundle did not include both the existing and current roots")
+	}
+
+	newRoot, _, _ := testCA(t, now.Add(-time.Minute), now.Add(10*365*24*time.Hour), nil, nil)
+	stagedBundle, err := manager.ensureTrustBundle(t.Context(), currentRoot, currentRoot, newRoot, now)
+	if err != nil {
+		t.Fatalf("trust bundle reconciliation for staged root failed: %v", err)
+	}
+	if !cert.ContainsAllRoots(stagedBundle.roots, []*x509.Certificate{oldRoot, currentRoot, newRoot}) {
+		t.Fatal("staged root bundle discarded an existing trust anchor")
+	}
+	if bytes.Contains(stagedBundle.secret.Data[istio.RootCertPEMKey], []byte("PRIVATE KEY")) {
+		t.Fatal("public trust bundle contains private key material")
+	}
+
+	// Activating newRoot (making it currentRoot and activeRoot) must NOT flip PEM order or hash.
+	activatedBundle, err := manager.ensureTrustBundle(t.Context(), newRoot, newRoot, newRoot, now)
+	if err != nil {
+		t.Fatalf("post-activation bundle reconciliation failed: %v", err)
+	}
+	if activatedBundle.hash != stagedBundle.hash {
+		t.Fatalf("bundle hash changed across root activation (%s != %s), causing redundant restarts", activatedBundle.hash, stagedBundle.hash)
+	}
+}
+
+func TestBootstrapReportsDegradedHierarchyWhenPriorRootExpired(t *testing.T) {
+	setupCARotationTestGlobals()
+	now := time.Now()
+
+	expiredRoot, expiredRootPEM, expiredRootKey := testCA(t, now.Add(-48*time.Hour), now.Add(-time.Hour), nil, nil)
+	_, intermediatePEM, _ := testCA(t, now.Add(-24*time.Hour), now.Add(24*time.Hour), expiredRoot, expiredRootKey)
+	newRoot, _, _ := testCA(t, now.Add(-time.Hour), now.Add(365*24*time.Hour), nil, nil)
+
+	legacySecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-istio-kcm-system-child-a-ca", Namespace: istio.IstioSystemNamespace},
+		Data: map[string][]byte{
+			corev1.TLSCertKey: intermediatePEM,
+			istio.CACertKey:   expiredRootPEM,
+		},
+	}
+	k8sClient := newCARotationTestClient(t, legacySecret)
+	manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false)
+
+	_, err := manager.ensureTrustBundle(t.Context(), newRoot, nil, newRoot, now)
+	if err == nil || !strings.Contains(err.Error(), "degraded CA hierarchy") {
+		t.Fatalf("expected degraded CA hierarchy error for expired ancestor root, got %v", err)
+	}
+}
+
+func TestCertificateChainsToRootChecksValidityWindow(t *testing.T) {
+	now := time.Now()
+	root, _, rootKey := testCA(t, now.Add(-time.Hour), now.Add(48*time.Hour), nil, nil)
+
+	t.Run("valid intermediate", func(t *testing.T) {
+		intermediate, _, _ := testCA(t, now.Add(-time.Minute), now.Add(24*time.Hour), root, rootKey)
+		if !cert.ChainsToRootAt(intermediate, root, now) {
+			t.Fatal("valid intermediate should chain to the current root")
+		}
+	})
+	t.Run("expired intermediate", func(t *testing.T) {
+		intermediate, _, _ := testCA(t, now.Add(-48*time.Hour), now.Add(-time.Hour), root, rootKey)
+		if cert.ChainsToRootAt(intermediate, root, now) {
+			t.Fatal("expired intermediate must not be considered migrated")
+		}
+	})
+	t.Run("intermediate outlives root", func(t *testing.T) {
+		intermediate, _, _ := testCA(t, now.Add(-time.Minute), now.Add(72*time.Hour), root, rootKey)
+		if cert.ChainsToRootAt(intermediate, root, now) {
+			t.Fatal("intermediate extending beyond the root must not be considered migrated")
+		}
+	})
+	t.Run("expired root", func(t *testing.T) {
+		expiredRoot, _, expKey := testCA(t, now.Add(-48*time.Hour), now.Add(-time.Minute), nil, nil)
+		intermediate, _, _ := testCA(t, now.Add(-48*time.Hour), now.Add(time.Hour), expiredRoot, expKey)
+		if cert.ChainsToRootAt(intermediate, expiredRoot, now) {
+			t.Fatal("intermediate under an expired root must not be considered valid")
+		}
+	})
+}
+
+func TestActivateStagedRootCopiesSigningMaterialToActiveSecret(t *testing.T) {
+	setupCARotationTestGlobals()
+	_, rootPEM, rootKey := testCA(t, time.Now().Add(-time.Hour), time.Now().Add(24*time.Hour), nil, nil)
+	staged := buildRootSecret(t, istio.StagedRootCASecretName(), rootPEM, rootKey)
+
+	k8sClient := newCARotationTestClient(t, staged)
+	manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false)
+
+	if err := manager.activateStagedRoot(t.Context(), staged); err != nil {
+		t.Fatalf("failed to activate staged root: %v", err)
+	}
+	active := new(corev1.Secret)
+	if err := k8sClient.Get(t.Context(), types.NamespacedName{Name: istio.RootCASecretName(), Namespace: istio.IstioSystemNamespace}, active); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(active.Data[corev1.TLSCertKey], rootPEM) ||
+		!bytes.Equal(active.Data[corev1.TLSPrivateKeyKey], staged.Data[corev1.TLSPrivateKeyKey]) {
+		t.Fatal("active root Secret does not contain staged signing material")
+	}
+	if active.Labels[labels.ManagedByLabel] != labels.ManagedByIstioOperator {
+		t.Fatal("active root Secret is not marked as operator-managed")
+	}
+	if len(cert.ParseCertificates(active.Data[istio.CACertKey])) != 1 {
+		t.Fatal("active root Secret is missing its public CA certificate")
+	}
+}
+
+func TestFullRolloverRepeatedAndFailedChildIsolation(t *testing.T) {
+	setupCARotationTestGlobals()
+	now := time.Now().UTC().Truncate(time.Second)
+	currentTime := now
+
+	root1, root1PEM, root1Key := testCA(t, now.Add(-2*time.Hour), now.Add(180*24*time.Hour), nil, nil)
+	mgmtInt1, mgmtInt1PEM, mgmtInt1Key := testCA(t, now.Add(-time.Hour), now.Add(90*24*time.Hour), root1, root1Key)
+	childAInt1, childAInt1PEM, _ := testCA(t, now.Add(-time.Hour), now.Add(90*24*time.Hour), root1, root1Key)
+	childBInt1, childBInt1PEM, _ := testCA(t, now.Add(-time.Hour), now.Add(90*24*time.Hour), root1, root1Key)
+	istiodLeaf1PEM := testLeafPEM(t, now.Add(-10*time.Minute), now.Add(50*time.Minute), mgmtInt1, mgmtInt1Key)
+
+	activeRootSecret := buildRootSecret(t, istio.RootCASecretName(), root1PEM, root1Key)
+	csrDeploy, istiodDeploy := testControlPlaneDeployments()
+	rootCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: istio.RootCertConfigMapName, Namespace: istio.IstioSystemNamespace},
+		Data:       map[string]string{istio.RootCertPEMKey: string(root1PEM)},
+	}
+	mwh, vwh := testIstioWebhooks(root1PEM)
+
+	mgmtCert := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "istio-ca-certificate-management",
+			Namespace: istio.IstioSystemNamespace,
+			Annotations: map[string]string{
+				istio.HelmReleaseNameAnnotation:      istio.IstioReleaseName,
+				istio.HelmReleaseNamespaceAnnotation: istio.IstioSystemNamespace,
+			},
+		},
+		Spec: cmv1.CertificateSpec{
+			IsCA:       true,
+			SecretName: "istio-ca-secret-management",
+			IssuerRef:  cmmetav1.ObjectReference{Name: istio.RootCAIssuerName()},
+		},
+	}
+	mgmtSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: mgmtCert.Spec.SecretName, Namespace: istio.IstioSystemNamespace},
+		Data:       map[string][]byte{corev1.TLSCertKey: mgmtInt1PEM, istio.CACertKey: root1PEM},
+	}
+	istiodCert := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      istio.IstiodCertificateName,
+			Namespace: istio.IstioSystemNamespace,
+			Annotations: map[string]string{
+				istio.HelmReleaseNameAnnotation:      istio.IstioReleaseName,
+				istio.HelmReleaseNamespaceAnnotation: istio.IstioSystemNamespace,
+			},
+		},
+		Spec: cmv1.CertificateSpec{
+			SecretName: "istiod-tls",
+			Duration:   &metav1.Duration{Duration: time.Hour},
+			IssuerRef:  cmmetav1.ObjectReference{Name: "istio-ca-issuer-management"},
+		},
+	}
+	istiodSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "istiod-tls", Namespace: istio.IstioSystemNamespace},
+		Data:       map[string][]byte{corev1.TLSCertKey: append(append([]byte(nil), istiodLeaf1PEM...), mgmtInt1PEM...)},
+	}
+
+	cdA := testMemberCluster("cluster-a")
+	cdB := testMemberCluster("cluster-b")
+	certA, secretA := testChildIntermediate(cdA, childAInt1PEM, root1PEM)
+	certB, secretB := testChildIntermediate(cdB, childBInt1PEM, root1PEM)
+	_ = childAInt1
+	_ = childBInt1
+
+	k8sClient := newCARotationTestClient(
+		t,
+		activeRootSecret, csrDeploy, istiodDeploy, rootCM, mwh, vwh,
+		mgmtCert, mgmtSecret, istiodCert, istiodSecret,
+		cdA, cdB, certA, secretA, certB, secretB,
+	)
+	manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false)
+	manager.now = func() time.Time { return currentTime }
+
+	// Stage replacement Root 2 (with a new private key).
+	root2, root2PEM, root2Key := testCA(t, now.Add(-time.Minute), now.Add(3650*24*time.Hour), nil, nil)
+	if err := k8sClient.Create(t.Context(), buildRootSecret(t, istio.StagedRootCASecretName(), root2PEM, root2Key)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: Bundle is created with [root1, root2]; local rollout starts; child MCS objects are created in parallel.
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseTrustBundleRollout)
+
+	// Simulate local istio-csr + istiod + webhooks picking up overlap bundle.
+	simulateLocalControlPlaneReady(t, k8sClient)
+	mustReconcile(t, manager)
+	// Second reconcile completes istiod rollout after csr published ConfigMap.
+	simulateLocalControlPlaneReady(t, k8sClient)
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseRootActivation)
+
+	// Step 2: Simulate healthy cluster-a deploying overlap bundle while cluster-b is unreachable.
+	markClusterMCSDeployed(t, k8sClient, cdA, true)
+	markClusterMCSDeployed(t, k8sClient, cdB, false)
+
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseIntermediateReissuance)
+
+	// Healthy management and cluster-a Certificates must have Issuing=True requested, while unreachable cluster-b must NOT yet be reissued.
+	assertIssuingCondition(t, k8sClient, mgmtCert.Name, true)
+	assertIssuingCondition(t, k8sClient, certA.Name, true)
+	assertIssuingCondition(t, k8sClient, certB.Name, false)
+
+	// Fulfill cert-manager issuance for mgmtCert and certA under Root 2.
+	mgmtInt2, mgmtInt2PEM, mgmtInt2Key := testCA(t, currentTime, currentTime.Add(90*24*time.Hour), root2, root2Key)
+	_, childAInt2PEM, _ := testCA(t, currentTime, currentTime.Add(90*24*time.Hour), root2, root2Key)
+	fulfillCertificateSecret(t, k8sClient, mgmtCert, mgmtInt2PEM, root2PEM)
+	fulfillCertificateSecret(t, k8sClient, certA, childAInt2PEM, root2PEM)
+
+	// Reconcile propagates cluster-a's new CA secret, triggers CSR rollout for new local signer, and requests istiod leaf renewal!
+	mustReconcile(t, manager)
+	assertIssuingCondition(t, k8sClient, istiodCert.Name, true)
+	istiodLeaf2PEM := testLeafPEM(t, currentTime, currentTime.Add(time.Hour), mgmtInt2, mgmtInt2Key)
+	fulfillCertificateSecret(t, k8sClient, istiodCert, append(append([]byte(nil), istiodLeaf2PEM...), mgmtInt2PEM...), root2PEM)
+	simulateLocalControlPlaneReady(t, k8sClient)
+	markClusterMCSDeployed(t, k8sClient, cdA, true)
+
+	// Because cluster-b is still offline, Root 1 MUST NOT be retired even if time advances!
+	currentTime = currentTime.Add(2 * time.Hour)
+	// Refresh short-lived istiod leaf as cert-manager's 30m periodic renewal would in a live cluster.
+	istiodLeafRefreshedPEM := testLeafPEM(t, currentTime.Add(-5*time.Minute), currentTime.Add(55*time.Minute), mgmtInt2, mgmtInt2Key)
+	fulfillCertificateSecret(t, k8sClient, istiodCert, append(append([]byte(nil), istiodLeafRefreshedPEM...), mgmtInt2PEM...), root2PEM)
+
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseIntermediateReissuance)
+	bundle := getBundleSecret(t, k8sClient)
+	if !cert.ContainsAllRoots(cert.ParseCertificates(bundle.Data[istio.RootCertPEMKey]), []*x509.Certificate{root1, root2}) {
+		t.Fatal("retiring root was prematurely removed while cluster-b remained unmigrated")
+	}
+
+	// Step 3: cluster-b recovers and deploys overlap bundle -> intermediate reissued -> deploys new CA secret -> enters leaf-drain.
+	markClusterMCSDeployed(t, k8sClient, cdB, true)
+	mustReconcile(t, manager)
+	assertIssuingCondition(t, k8sClient, certB.Name, true)
+	_, childBInt2PEM, _ := testCA(t, currentTime, currentTime.Add(90*24*time.Hour), root2, root2Key)
+	fulfillCertificateSecret(t, k8sClient, certB, childBInt2PEM, root2PEM)
+	mustReconcile(t, manager)
+	markClusterMCSDeployed(t, k8sClient, cdB, true)
+
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseLeafDrain)
+
+	// Step 4: Advance past leafLifetime -> retires Root 1 -> waits for local & child convergence -> complete!
+	currentTime = currentTime.Add(time.Hour + time.Minute)
+	istiodLeafPostDrainPEM := testLeafPEM(t, currentTime.Add(-5*time.Minute), currentTime.Add(55*time.Minute), mgmtInt2, mgmtInt2Key)
+	fulfillCertificateSecret(t, k8sClient, istiodCert, append(append([]byte(nil), istiodLeafPostDrainPEM...), mgmtInt2PEM...), root2PEM)
+
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseTrustBundleRetirementRollout)
+
+	// Before local ConfigMap/webhooks drop Root 1, must NOT report complete!
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseTrustBundleRetirementRollout)
+
+	// Converge local control plane and child MCS to single-root [root2].
+	simulateLocalControlPlaneReady(t, k8sClient)
+	mustReconcile(t, manager)
+	simulateLocalControlPlaneReady(t, k8sClient)
+	markClusterMCSDeployed(t, k8sClient, cdA, true)
+	markClusterMCSDeployed(t, k8sClient, cdB, true)
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseComplete)
+
+	bundle = getBundleSecret(t, k8sClient)
+	if !cert.SameRootSet(cert.ParseCertificates(bundle.Data[istio.RootCertPEMKey]), []*x509.Certificate{root2}) {
+		t.Fatal("completed bundle should contain only root2")
+	}
+
+	// Step 5: Second rollover (Root 2 -> Root 3) verifies no root accumulation.
+	root3, root3PEM, root3Key := testCA(t, currentTime, currentTime.Add(3650*24*time.Hour), nil, nil)
+	staged := buildRootSecret(t, istio.StagedRootCASecretName(), root3PEM, root3Key)
+	if err := k8sClient.Update(t.Context(), staged); err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, manager)
+	bundle = getBundleSecret(t, k8sClient)
+	if !cert.SameRootSet(cert.ParseCertificates(bundle.Data[istio.RootCertPEMKey]), []*x509.Certificate{root2, root3}) {
+		t.Fatal("second rollover should contain only root2 and root3 without root1")
+	}
+}
+
+func setupCARotationTestGlobals() {
+	record.DefaultRecorder = events.NewFakeRecorder(64)
+	istio.IstioSystemNamespace = testIstioSystemNamespace
+	istio.IstioReleaseName = testIstioReleaseName
+	istio.ReleaseVersion = "0-6-1"
+}
+
+func newCARotationTestClient(t *testing.T, objects ...client.Object) client.Client {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		k8sscheme.AddToScheme,
+		cmv1.AddToScheme,
+		kcmv1beta1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&appsv1.Deployment{}, &cmv1.Certificate{}, &kcmv1beta1.MultiClusterService{}).
+		WithObjects(objects...).
+		Build()
+}
+
+func buildRootSecret(t *testing.T, name string, certPEM []byte, key *ecdsa.PrivateKey) *corev1.Secret {
+	t.Helper()
+	privateKeyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: istio.IstioSystemNamespace},
+		Type:       corev1.SecretTypeTLS,
+		Data: map[string][]byte{
+			corev1.TLSCertKey:       certPEM,
+			corev1.TLSPrivateKeyKey: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateKeyDER}),
+			istio.CACertKey:         certPEM,
+		},
+	}
+}
+
+func testControlPlaneDeployments() (*appsv1.Deployment, *appsv1.Deployment) {
+	replicas := int32(1)
+	csr := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "cert-manager-istio-csr", Namespace: istio.IstioSystemNamespace, Generation: 1},
+		Spec: appsv1.DeploymentSpec{
+			Replicas: &replicas,
+			Template: corev1.PodTemplateSpec{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "cert-manager-istio-csr"}}},
+			},
+		},
+	}
+	istiod := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       "istiod",
+			Namespace:  istio.IstioSystemNamespace,
+			Labels:     map[string]string{"app": "istiod"},
+			Generation: 1,
+		},
+		Spec: appsv1.DeploymentSpec{Replicas: &replicas},
+	}
+	return csr, istiod
+}
+
+func testIstioWebhooks(caBundle []byte) (*admissionregistrationv1.MutatingWebhookConfiguration, *admissionregistrationv1.ValidatingWebhookConfiguration) {
+	svc := &admissionregistrationv1.ServiceReference{Name: "istiod", Namespace: istio.IstioSystemNamespace}
+	mwh := &admissionregistrationv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "istio-sidecar-injector"},
+		Webhooks: []admissionregistrationv1.MutatingWebhook{{
+			Name:         "sidecar-injector.istio.io",
+			ClientConfig: admissionregistrationv1.WebhookClientConfig{Service: svc, CABundle: caBundle},
+		}},
+	}
+	vwh := &admissionregistrationv1.ValidatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: "istiod-default-validator"},
+		Webhooks: []admissionregistrationv1.ValidatingWebhook{{
+			Name:         "validation.istio.io",
+			ClientConfig: admissionregistrationv1.WebhookClientConfig{Service: svc, CABundle: caBundle},
+		}},
+	}
+	return mwh, vwh
+}
+
+func testMemberCluster(name string) *kcmv1beta1.ClusterDeployment {
+	return &kcmv1beta1.ClusterDeployment{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: "kcm-system",
+			Labels: map[string]string{
+				labels.IstioRoleLabel: labels.IstioRoleLabelMemberValue,
+				labels.IstioMeshLabel: "mesh-a",
+			},
+		},
+	}
+}
+
+func testChildIntermediate(cd *kcmv1beta1.ClusterDeployment, intPEM, rootPEM []byte) (*cmv1.Certificate, *corev1.Secret) {
+	secretName := cert.GetCASecretName(cd.Name, cd.Namespace)
+	certificate := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      cert.GetCertName(cd.Name, cd.Namespace),
+			Namespace: istio.IstioSystemNamespace,
+			Labels: map[string]string{
+				labels.ManagedByLabel:        labels.ManagedByIstioOperator,
+				labels.ClusterNameLabel:      cd.Name,
+				labels.ClusterNamespaceLabel: cd.Namespace,
+			},
+		},
+		Spec: cmv1.CertificateSpec{
+			IsCA:       true,
+			SecretName: secretName,
+			IssuerRef:  cmmetav1.ObjectReference{Name: istio.RootCAIssuerName()},
+		},
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: istio.IstioSystemNamespace},
+		Data:       map[string][]byte{corev1.TLSCertKey: intPEM, istio.CACertKey: rootPEM},
+	}
+	return certificate, secret
+}
+
+func simulateLocalControlPlaneReady(t *testing.T, c client.Client) {
+	t.Helper()
+	bundle := getBundleSecret(t, c)
+	bundlePEM := bundle.Data[istio.RootCertPEMKey]
+
+	var deployments appsv1.DeploymentList
+	if err := c.List(t.Context(), &deployments, client.InNamespace(istio.IstioSystemNamespace)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range deployments.Items {
+		d := &deployments.Items[i]
+		d.Status.ObservedGeneration = d.Generation
+		d.Status.Replicas = 1
+		d.Status.UpdatedReplicas = 1
+		d.Status.AvailableReplicas = 1
+		if err := c.Status().Update(t.Context(), d); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cm := new(corev1.ConfigMap)
+	if err := c.Get(t.Context(), types.NamespacedName{Name: istio.RootCertConfigMapName, Namespace: istio.IstioSystemNamespace}, cm); err != nil {
+		t.Fatal(err)
+	}
+	cm.Data[istio.RootCertPEMKey] = string(bundlePEM)
+	if err := c.Update(t.Context(), cm); err != nil {
+		t.Fatal(err)
+	}
+
+	mwh := new(admissionregistrationv1.MutatingWebhookConfiguration)
+	if err := c.Get(t.Context(), types.NamespacedName{Name: "istio-sidecar-injector"}, mwh); err != nil {
+		t.Fatal(err)
+	}
+	mwh.Webhooks[0].ClientConfig.CABundle = append([]byte(nil), bundlePEM...)
+	if err := c.Update(t.Context(), mwh); err != nil {
+		t.Fatal(err)
+	}
+
+	vwh := new(admissionregistrationv1.ValidatingWebhookConfiguration)
+	if err := c.Get(t.Context(), types.NamespacedName{Name: "istiod-default-validator"}, vwh); err != nil {
+		t.Fatal(err)
+	}
+	vwh.Webhooks[0].ClientConfig.CABundle = append([]byte(nil), bundlePEM...)
+	if err := c.Update(t.Context(), vwh); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func markClusterMCSDeployed(t *testing.T, c client.Client, cd *kcmv1beta1.ClusterDeployment, deployed bool) {
+	t.Helper()
+	mcs := new(kcmv1beta1.MultiClusterService)
+	if err := c.Get(t.Context(), types.NamespacedName{Name: multicluster.MultiClusterServiceName(cd.Name, cd.Namespace)}, mcs); err != nil {
+		t.Fatal(err)
+	}
+	mcs.Status.ObservedGeneration = mcs.Generation
+	mcs.Status.MatchingClusters = []kcmv1beta1.MatchingCluster{{
+		ObjectReference: &corev1.ObjectReference{Name: cd.Name, Namespace: cd.Namespace},
+		Deployed:        deployed,
+	}}
+	if err := c.Status().Update(t.Context(), mcs); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func fulfillCertificateSecret(t *testing.T, c client.Client, certificate *cmv1.Certificate, tlsPEM, caPEM []byte) {
+	t.Helper()
+	secret := new(corev1.Secret)
+	if err := c.Get(t.Context(), types.NamespacedName{Name: certificate.Spec.SecretName, Namespace: certificate.Namespace}, secret); err != nil {
+		t.Fatal(err)
+	}
+	secret.Data[corev1.TLSCertKey] = tlsPEM
+	secret.Data[istio.CACertKey] = caPEM
+	if err := c.Update(t.Context(), secret); err != nil {
+		t.Fatal(err)
+	}
+
+	latest := new(cmv1.Certificate)
+	if err := c.Get(t.Context(), types.NamespacedName{Name: certificate.Name, Namespace: certificate.Namespace}, latest); err != nil {
+		t.Fatal(err)
+	}
+	latest.Status.Conditions = nil
+	if err := c.Status().Update(t.Context(), latest); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustReconcile(t *testing.T, manager *CARotationManager) {
+	t.Helper()
+	if err := manager.reconcile(t.Context()); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+}
+
+func getBundleSecret(t *testing.T, c client.Client) *corev1.Secret {
+	t.Helper()
+	bundle := new(corev1.Secret)
+	if err := c.Get(t.Context(), types.NamespacedName{Name: istio.RootBundleSecretName, Namespace: istio.IstioSystemNamespace}, bundle); err != nil {
+		t.Fatal(err)
+	}
+	return bundle
+}
+
+func assertRotationPhase(t *testing.T, c client.Client, expected string) {
+	t.Helper()
+	bundle := getBundleSecret(t, c)
+	if got := bundle.Annotations[CARotationPhaseAnnotation]; got != expected {
+		t.Fatalf("expected rotation phase %q, got %q (message: %q)", expected, got, bundle.Annotations[CARotationMessageAnnotation])
+	}
+}
+
+func assertIssuingCondition(t *testing.T, c client.Client, certName string, expected bool) {
+	t.Helper()
+	certificate := new(cmv1.Certificate)
+	if err := c.Get(t.Context(), types.NamespacedName{Name: certName, Namespace: istio.IstioSystemNamespace}, certificate); err != nil {
+		t.Fatal(err)
+	}
+	got := cmapiutil.CertificateHasCondition(certificate, cmv1.CertificateCondition{
+		Type:   cmv1.CertificateConditionIssuing,
+		Status: cmmetav1.ConditionTrue,
+	})
+	if got != expected {
+		t.Fatalf("certificate %q Issuing condition = %v, want %v", certName, got, expected)
+	}
+}
+
+func TestRootRenewalWithSameKeyDoesNotForceIntermediateReissuance(t *testing.T) {
+	now := time.Now()
+	root1, _, rootKey := testCA(t, now.Add(-24*time.Hour), now.Add(30*24*time.Hour), nil, nil)
+	intermediate, _, _ := testCA(t, now.Add(-time.Hour), now.Add(15*24*time.Hour), root1, rootKey)
+
+	// Re-issue root CA using the exact same private key with an extended expiry.
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(now.UnixNano() + 1),
+		Subject:               root1.Subject,
+		Issuer:                root1.Subject,
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              now.Add(365 * 24 * time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &rootKey.PublicKey, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root2, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !cert.ChainsToRootAt(intermediate, root2, now) {
+		t.Fatal("existing intermediate signed by the same root key should remain valid under the renewed root")
+	}
+}
+
+func testLeafPEM(
+	t *testing.T,
+	notBefore, notAfter time.Time,
+	parent *x509.Certificate,
+	parentKey *ecdsa.PrivateKey,
+) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: "istiod.istio-system.svc"},
+		DNSNames:              []string{"istiod.istio-system.svc"},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: pemCertificateType, Bytes: der})
+}
+
+func testCA(
+	t interface {
+		Helper()
+		Fatal(args ...any)
+	},
+	notBefore, notAfter time.Time,
+	parent *x509.Certificate,
+	parentKey *ecdsa.PrivateKey,
+) (*x509.Certificate, []byte, *ecdsa.PrivateKey) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(time.Now().UnixNano()),
+		Subject:               pkix.Name{CommonName: "test ca", Organization: []string{"Istio"}},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	if parent == nil {
+		template.Subject.CommonName = "test root"
+		template.Issuer = template.Subject
+		parent = template
+		parentKey = key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, parentKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certificate, pem.EncodeToMemory(&pem.Block{Type: pemCertificateType, Bytes: der}), key
+}

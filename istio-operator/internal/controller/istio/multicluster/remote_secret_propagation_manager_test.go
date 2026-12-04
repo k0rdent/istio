@@ -7,8 +7,10 @@ import (
 
 	kcmv1beta1 "github.com/K0rdent/kcm/api/v1beta1"
 	"github.com/k0rdent/istio/istio-operator/internal/controller/istio"
+	"github.com/k0rdent/istio/istio-operator/internal/controller/istio/cert"
 	"github.com/k0rdent/istio/istio-operator/internal/controller/record"
 	"github.com/k0rdent/istio/istio-operator/internal/labels"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -81,8 +83,11 @@ func TestTryCreate_SkipsUpdateWhenVersionUnchanged(t *testing.T) {
 	setupTest(t, "1.0.0")
 
 	cd := newClusterDeployment()
-
-	existingMCS := New(nil).generateMultiClusterService(cd)
+	sourceClient := newFakeClient(t)
+	existingMCS, err := New(sourceClient).desiredMultiClusterService(context.Background(), cd)
+	if err != nil {
+		t.Fatalf("failed to generate desired MCS: %v", err)
+	}
 	existingMCS.ResourceVersion = "999"
 	c := newFakeClient(t, existingMCS)
 	manager := New(c)
@@ -166,6 +171,18 @@ func newFakeClient(t *testing.T, objects ...client.Object) client.Client {
 	if err := kcmv1beta1.AddToScheme(s); err != nil {
 		t.Fatalf("failed to add kcm scheme: %v", err)
 	}
+
+	cd := newClusterDeployment()
+	objects = append(objects,
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: RootBundleSecretName, Namespace: istio.IstioSystemNamespace},
+			Data:       map[string][]byte{"root-cert.pem": []byte("test root certificate")},
+		},
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: cert.GetCASecretName(cd.Name, cd.Namespace), Namespace: istio.IstioSystemNamespace},
+			Data:       map[string][]byte{corev1.TLSCertKey: []byte("test intermediate certificate")},
+		},
+	)
 
 	return fake.NewClientBuilder().
 		WithScheme(s).
