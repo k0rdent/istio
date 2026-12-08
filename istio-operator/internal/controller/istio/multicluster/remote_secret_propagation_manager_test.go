@@ -350,14 +350,14 @@ func TestRootBundleHandoffPreservesClaimsUntilBothMembersAreReady(t *testing.T) 
 		t.Fatal(err)
 	}
 	bundle := getRootBundleMCS(t, c)
-	if bundle.Spec.ServiceSpec.Priority <= 100 {
+	if bundle.Spec.ServiceSpec.Priority <= 100 { //nolint:staticcheck // Verify legacy precedence behavior.
 		t.Fatal("shared MCS must take precedence over legacy claims")
 	}
 	for _, cd := range []*kcmv1beta1.ClusterDeployment{a, b} {
 		legacy := manager.generateMultiClusterService(cd)
 		legacy.Annotations = map[string]string{RootBundleHashAnnotation: "root-v1", "test-checkpoint": "preserve"}
 		legacy.Spec.ServiceSpec.Services = append(legacy.Spec.ServiceSpec.Services, bundle.Spec.ServiceSpec.Services...)
-		legacy.Spec.ServiceSpec.TemplateResourceRefs = append(legacy.Spec.ServiceSpec.TemplateResourceRefs, bundle.Spec.ServiceSpec.TemplateResourceRefs...)
+		legacy.Spec.ServiceSpec.TemplateResourceRefs = append(legacy.Spec.ServiceSpec.TemplateResourceRefs, bundle.Spec.ServiceSpec.TemplateResourceRefs...) //nolint:staticcheck // Exercise legacy handoff behavior.
 		if err := c.Create(ctx, legacy); err != nil {
 			t.Fatal(err)
 		}
@@ -384,7 +384,7 @@ func TestRootBundleHandoffPreservesClaimsUntilBothMembersAreReady(t *testing.T) 
 		if got := mcs.Spec.ServiceSpec.Services; len(got) != 2 {
 			t.Errorf("expected only discovery and CA services after handoff: %v", got)
 		}
-		if got := mcs.Spec.ServiceSpec.TemplateResourceRefs; len(got) != 2 {
+		if got := mcs.Spec.ServiceSpec.TemplateResourceRefs; len(got) != 2 { //nolint:staticcheck // Verify legacy source refs are preserved during handoff.
 			t.Errorf("expected only discovery and CA source refs after handoff: %v", got)
 		}
 	}

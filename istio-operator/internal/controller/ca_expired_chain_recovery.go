@@ -57,7 +57,8 @@ func (m *CARotationManager) reconcileExpiredChainRecovery(
 	if token == "" {
 		return manualRotationState{}, nil
 	}
-	var progress, blockers []string
+	var progress []string
+	blockers := make([]string, 0, len(migration.blockers)+len(clusterState.blockers))
 	blockers = append(blockers, migration.blockers...)
 	blockers = append(blockers, clusterState.blockers...)
 	allDone := migration.allMigrated && len(blockers) == 0
