@@ -64,6 +64,55 @@ helm template smoke "charts/k0rdent-istio" >"$main_render"
 
 grep -q -- "template: k0rdent-istio-propagation" "$main_render"
 
+# Verify the root Certificate and Issuer use the correct Secrets with and without the operator.
+check_root_secrets() {
+  local operator_enabled="$1"
+  local certificate_secret="$2"
+  helm template smoke "charts/k0rdent-istio" -s templates/cert/root-ca.yaml \
+    --set rootCA.enabled=true --set "operator.enabled=$operator_enabled" \
+    --set rootCA.externalBundleProvided=true |
+    awk -v expected="$certificate_secret" '
+      /^kind: / { kind = $2 }
+      /^  secretName: / && kind == "Certificate" {
+        if ($2 != expected) exit 1
+        certificate++
+      }
+      /^    secretName: / && kind == "Issuer" {
+        if ($2 != "k0rdent-istio-root") exit 1
+        issuer++
+      }
+      END { if (certificate != 1 || issuer != 1) exit 1 }
+    '
+}
+
+check_root_secrets true k0rdent-istio-root-next
+check_root_secrets false k0rdent-istio-root
+
+# External or operator-disabled installations must choose discovery or supply the default bundle.
+for settings in 'rootCA.enabled=false' 'operator.enabled=false'; do
+  if error="$(helm template smoke "charts/k0rdent-istio" --set "$settings" 2>&1)"; then
+    echo "Expected a missing root bundle configuration to fail for $settings"
+    exit 1
+  fi
+  echo "$error" | grep -q -- "rootCA.externalBundleProvided=true"
+  echo "$error" | grep -q -- "issuer root discovery"
+done
+
+helm template smoke "charts/k0rdent-istio" --set rootCA.enabled=false \
+  --set-string 'cert-manager-istio-csr.app.tls.rootCAFile=' \
+  -s charts/cert-manager-istio-csr/templates/deployment.yaml >"$main_render"
+grep -q -- '"--root-ca-file="' "$main_render"
+
+helm template smoke "charts/k0rdent-istio" --set rootCA.enabled=false \
+  --set rootCA.externalBundleProvided=true \
+  -s charts/cert-manager-istio-csr/templates/deployment.yaml >"$main_render"
+grep -q -- '--root-ca-file=/etc/cert-manager/ca/root-cert.pem' "$main_render"
+
+helm template smoke "charts/k0rdent-istio" --set rootCA.enabled=false \
+  --set-string 'cert-manager-istio-csr.app.tls.rootCAFile=/custom/ca.pem' \
+  -s charts/cert-manager-istio-csr/templates/deployment.yaml >"$main_render"
+grep -q -- '--root-ca-file=/custom/ca.pem' "$main_render"
+
 # Verify invalid CA lifetime combinations fail chart rendering with actionable diagnostics.
 if helm template smoke "charts/k0rdent-istio" --set rootCA.renewBeforeHours=100 --set intermediateCA.durationHours=200 >/dev/null 2>&1; then
   echo "Expected k0rdent-istio render to fail when rootCA.renewBeforeHours <= intermediateCA.durationHours"
@@ -90,6 +139,34 @@ awk '/values: \|/{flag=1; next} flag{sub(/^          /, ""); print}' "$mcs_rende
 grep -q -- "--max-client-certificate-duration=2h" "$child_render"
 grep -q -- "--serving-certificate-duration=2h" "$child_render"
 grep -q -- "--root-ca-file=/etc/cert-manager/ca/root-cert.pem" "$child_render"
+
+# An external root configured for discovery must not force a missing bundle on members.
+helm template smoke "charts/k0rdent-istio" -n istio-system \
+  --set rootCA.enabled=false --set-string 'cert-manager-istio-csr.app.tls.rootCAFile=' \
+  -s templates/k0rdent/istio/mcs.yaml >"$mcs_render"
+awk '/values: \|/{flag=1; next} flag{sub(/^          /, ""); print}' "$mcs_render" \
+  | sed 's/{{[^}]*}}/child-a/g' \
+  | helm template child "charts/k0rdent-istio" -n istio-system -f - -s charts/cert-manager-istio-csr/templates/deployment.yaml >"$child_render"
+grep -q -- '"--root-ca-file="' "$child_render"
+
+# An explicitly supplied external bundle remains enabled on members.
+helm template smoke "charts/k0rdent-istio" -n istio-system \
+  --set rootCA.enabled=false --set rootCA.externalBundleProvided=true \
+  -s templates/k0rdent/istio/mcs.yaml >"$mcs_render"
+awk '/values: \|/{flag=1; next} flag{sub(/^          /, ""); print}' "$mcs_render" \
+  | sed 's/{{[^}]*}}/child-a/g' \
+  | helm template child "charts/k0rdent-istio" -n istio-system -f - -s charts/cert-manager-istio-csr/templates/deployment.yaml >"$child_render"
+grep -q -- '--root-ca-file=/etc/cert-manager/ca/root-cert.pem' "$child_render"
+
+# Supplying a bundle does not override an explicit choice of discovery.
+helm template smoke "charts/k0rdent-istio" -n istio-system \
+  --set rootCA.enabled=false --set rootCA.externalBundleProvided=true \
+  --set-string 'cert-manager-istio-csr.app.tls.rootCAFile=' \
+  -s templates/k0rdent/istio/mcs.yaml >"$mcs_render"
+awk '/values: \|/{flag=1; next} flag{sub(/^          /, ""); print}' "$mcs_render" \
+  | sed 's/{{[^}]*}}/child-a/g' \
+  | helm template child "charts/k0rdent-istio" -n istio-system -f - -s charts/cert-manager-istio-csr/templates/deployment.yaml >"$child_render"
+grep -q -- '"--root-ca-file="' "$child_render"
 
 rm -f "$ns_render" "$gw_render" "$prop_render" "$main_render" "$mcs_render" "$child_render"
 

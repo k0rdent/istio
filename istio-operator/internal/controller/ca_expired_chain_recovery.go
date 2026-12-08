@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	kcmv1beta1 "github.com/K0rdent/kcm/api/v1beta1"
@@ -40,11 +42,9 @@ const (
 // +kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get
 // +kubebuilder:rbac:groups=apps,resources=statefulsets;daemonsets,verbs=get;patch
 
-// reconcileExpiredChainRecovery finishes an automatic expired-chain recovery after
-// all intermediates were reissued under the current root. Proxies that only
-// trust the expired root cannot fetch new trust on their own, so it refreshes
-// member Istiod certificates and restarts Istiod and injected workloads once per
-// cluster.
+// reconcileExpiredChainRecovery recovers each target after its own certificates
+// have migrated. Proxies that only trust the expired root cannot fetch new trust
+// on their own, so it restarts Istiod and injected workloads once per cluster.
 func (m *CARotationManager) reconcileExpiredChainRecovery(
 	ctx context.Context,
 	targetRoot *x509.Certificate,
@@ -57,23 +57,30 @@ func (m *CARotationManager) reconcileExpiredChainRecovery(
 	if token == "" {
 		return manualRotationState{}, nil
 	}
-	// The regular migration status reports progress until every intermediate chains to the current root.
-	if !migration.allMigrated || len(migration.blockers) > 0 || len(clusterState.blockers) > 0 {
-		return manualRotationState{}, nil
-	}
-
 	var progress, blockers []string
-	allDone := true
+	blockers = append(blockers, migration.blockers...)
+	blockers = append(blockers, clusterState.blockers...)
+	allDone := migration.allMigrated && len(blockers) == 0
 
-	done, waitMsg, blocker := m.recoverManagementWorkloads(ctx, bundle, token)
-	appendFeedback(&progress, &blockers, waitMsg, blocker)
-	if !done {
+	if migration.localReady {
+		done, waitMsg, blocker := m.recoverManagementWorkloads(ctx, bundle, token)
+		appendFeedback(&progress, &blockers, waitMsg, blocker)
+		if !done {
+			allDone = false
+		}
+	} else {
+		progress = append(progress, "waiting for management certificates to migrate before expired-chain recovery")
 		allDone = false
 	}
 
 	allowedRoots := []*x509.Certificate{targetRoot}
 	for i := range clusterState.deployments {
 		cd := &clusterState.deployments[i]
+		if !migration.memberReady[clusterKey(cd.Namespace, cd.Name)] {
+			progress = append(progress, fmt.Sprintf("waiting for cluster %s/%s certificates and CA propagation before expired-chain recovery", cd.Namespace, cd.Name))
+			allDone = false
+			continue
+		}
 		leavesDone, leafWait, leafBlocker, err := m.reconcileChildLeafTrigger(
 			ctx,
 			cd,
@@ -101,6 +108,9 @@ func (m *CARotationManager) reconcileExpiredChainRecovery(
 	}
 
 	if !allDone {
+		if !migration.allMigrated && len(progress) == 0 && len(blockers) == 0 {
+			progress = append(progress, "waiting for all certificates to migrate before completing expired-chain recovery")
+		}
 		return summarizeManualState(PhaseExpiredChainRecovery, progress, blockers), nil
 	}
 
@@ -184,15 +194,16 @@ func restartClusterAfterRecovery(
 }
 
 // restartInjectedWorkloads patches the pod template of every Deployment,
-// StatefulSet, and DaemonSet owning a sidecar-injected pod. Rollout completion
-// is not awaited because unrelated workload health must not block recovery.
+// StatefulSet, and DaemonSet owning a sidecar-injected pod. For strategies that
+// can leave pods on an old template, it waits until those pods have the token.
 func restartInjectedWorkloads(ctx context.Context, k8sClient client.Client, token string) error {
 	pods := new(corev1.PodList)
 	if err := k8sClient.List(ctx, pods, client.HasLabels{istioTLSModeLabel}); err != nil {
 		return fmt.Errorf("failed to list sidecar-injected pods: %w", err)
 	}
 
-	seen := make(map[string]struct{})
+	seen := make(map[string]bool)
+	var pendingPods []string
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		owner := metav1.GetControllerOf(pod)
@@ -229,40 +240,53 @@ func restartInjectedWorkloads(ctx context.Context, k8sClient client.Client, toke
 		}
 
 		key := kind + "/" + pod.Namespace + "/" + name
-		if _, done := seen[key]; done {
-			continue
+		checkPods, done := seen[key]
+		if !done {
+			var err error
+			checkPods, err = restartWorkload(ctx, k8sClient, workload, pod.Namespace, name, token)
+			if err != nil {
+				return err
+			}
+			seen[key] = checkPods
 		}
-		seen[key] = struct{}{}
-
-		if err := restartWorkload(ctx, k8sClient, workload, pod.Namespace, name, token); err != nil {
-			return err
+		if checkPods && pod.Annotations[caRecoveryRestartPodAnnotation] != token {
+			pendingPods = append(pendingPods, fmt.Sprintf("%s pod %s/%s", key, pod.Namespace, pod.Name))
 		}
+	}
+	if len(pendingPods) > 0 {
+		sort.Strings(pendingPods)
+		return fmt.Errorf("injected pods have not picked up the recovery token with OnDelete or partitioned updates: %s; wait for rollout or manually restart the listed pods", strings.Join(pendingPods, ", "))
 	}
 	return nil
 }
 
-// restartWorkload sets the recovery token on a workload's pod template when it differs.
-func restartWorkload(ctx context.Context, k8sClient client.Client, workload client.Object, namespace, name, token string) error {
+// restartWorkload returns whether its update strategy requires checking individual pods.
+func restartWorkload(ctx context.Context, k8sClient client.Client, workload client.Object, namespace, name, token string) (bool, error) {
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, workload); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil
+			return false, nil
 		}
-		return fmt.Errorf("failed to read workload %s/%s: %w", namespace, name, err)
+		return false, fmt.Errorf("failed to read workload %s/%s: %w", namespace, name, err)
 	}
 
 	var template *corev1.PodTemplateSpec
+	checkPods := false
 	switch typed := workload.(type) {
 	case *appsv1.Deployment:
 		template = &typed.Spec.Template
 	case *appsv1.StatefulSet:
 		template = &typed.Spec.Template
+		strategy := typed.Spec.UpdateStrategy
+		checkPods = strategy.Type == appsv1.OnDeleteStatefulSetStrategyType ||
+			(strategy.RollingUpdate != nil && strategy.RollingUpdate.Partition != nil && *strategy.RollingUpdate.Partition > 0)
 	case *appsv1.DaemonSet:
 		template = &typed.Spec.Template
+		checkPods = typed.Spec.UpdateStrategy.Type == appsv1.OnDeleteDaemonSetStrategyType
 	default:
-		return nil
+		return false, nil
 	}
 	if template.Annotations[caRecoveryRestartPodAnnotation] == token {
-		return nil
+		return checkPods, nil
 	}
 
 	base := workload.DeepCopyObject().(client.Object)
@@ -271,7 +295,7 @@ func restartWorkload(ctx context.Context, k8sClient client.Client, workload clie
 	}
 	template.Annotations[caRecoveryRestartPodAnnotation] = token
 	if err := k8sClient.Patch(ctx, workload, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("failed to restart workload %s/%s: %w", namespace, name, err)
+		return false, fmt.Errorf("failed to restart workload %s/%s: %w", namespace, name, err)
 	}
-	return nil
+	return checkPods, nil
 }

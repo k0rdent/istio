@@ -723,8 +723,11 @@ func (m *CARotationManager) reconcileChildIntermediateTrigger(
 		nil,
 		now,
 	)
-	if err != nil || !leavesReady {
-		return false, waitMsg, blocker, err
+	if err != nil {
+		return false, "", fmt.Sprintf("%s: failed to refresh control-plane leaves: %v", clusterLabel, err), nil
+	}
+	if !leavesReady {
+		return false, waitMsg, blocker, nil
 	}
 
 	if err := m.markHandled(ctx, mcs, handledAnnotation, tokenValue, triggerID); err != nil {
@@ -798,10 +801,6 @@ func (m *CARotationManager) reconcileChildLeafTrigger(
 	if err != nil {
 		return false, "", fmt.Sprintf("cluster %s/%s: %v", cd.Namespace, cd.Name, err), nil
 	}
-	if strings.TrimSpace(mcs.Annotations[handledAnnotation]) == tokenValue {
-		return true, "", "", nil
-	}
-
 	deployed, err := m.propagation.IsDeployed(ctx, cd, bundleHash)
 	if err != nil {
 		return false, "", "", err
@@ -818,6 +817,12 @@ func (m *CARotationManager) reconcileChildLeafTrigger(
 	signer, err := cert.ParseFirstCertificate(caSecret.Data[corev1.TLSCertKey])
 	if err != nil {
 		return false, "", fmt.Sprintf("cluster %s/%s CA Secret %s/%s has invalid tls.crt: %v", cd.Namespace, cd.Name, istio.IstioSystemNamespace, caSecretName, err), nil
+	}
+	if !chainsToAnyRootAt(signer, allowedRoots, now) {
+		return false, fmt.Sprintf("waiting for cluster %s/%s intermediate CA to chain to a current root", cd.Namespace, cd.Name), "", nil
+	}
+	if strings.TrimSpace(mcs.Annotations[handledAnnotation]) == tokenValue {
+		return true, "", "", nil
 	}
 
 	clusterClient, err := m.clusterClientFor(ctx, cd)
@@ -847,8 +852,11 @@ func (m *CARotationManager) reconcileChildLeafTrigger(
 		ensureBaseline,
 		now,
 	)
-	if err != nil || !ready {
-		return false, waitMsg, blocker, err
+	if err != nil {
+		return false, "", fmt.Sprintf("%s: failed to refresh control-plane leaves: %v", clusterLabel, err), nil
+	}
+	if !ready {
+		return false, waitMsg, blocker, nil
 	}
 
 	if err := m.markHandled(ctx, mcs, handledAnnotation, tokenValue, forceTriggerID); err != nil {

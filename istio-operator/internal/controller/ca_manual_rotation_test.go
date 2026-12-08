@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/k0rdent/istio/istio-operator/internal/controller/istio"
 	"github.com/k0rdent/istio/istio-operator/internal/controller/istio/cert"
 	"github.com/k0rdent/istio/istio-operator/internal/controller/istio/multicluster"
+	"github.com/k0rdent/istio/istio-operator/internal/hash"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -48,6 +50,29 @@ type manualRotationEnv struct {
 	mgmtIntKey  *ecdsa.PrivateKey
 	childA      *manualRotationChildFixture
 	childB      *manualRotationChildFixture
+}
+
+type failingControlPlaneClient struct {
+	client.Client
+	failList bool
+}
+
+func (c *failingControlPlaneClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if !c.failList {
+		if _, ok := obj.(*cmv1.Certificate); ok {
+			return errors.New("simulated API failure")
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *failingControlPlaneClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if c.failList {
+		if _, ok := list.(*appsv1.DeploymentList); ok {
+			return errors.New("simulated API failure")
+		}
+	}
+	return c.Client.List(ctx, list, opts...)
 }
 
 func setupManualRotationEnv(t *testing.T) *manualRotationEnv {
@@ -241,6 +266,403 @@ func (e *manualRotationEnv) newManager() *CARotationManager {
 		return nil, fmt.Errorf("unexpected cluster %s/%s", cd.Namespace, cd.Name)
 	}
 	return mgr
+}
+
+func TestExpiredChainRecoveryProgressesPerTarget(t *testing.T) {
+	env := setupManualRotationEnv(t)
+	mgr := env.newManager()
+	const token = "recovery-1"
+
+	for _, c := range []client.Client{env.mgmtClient, env.childA.k8sClient, env.childB.k8sClient} {
+		if c != env.mgmtClient {
+			_, istiod := testControlPlaneDeployments()
+			markDeploymentsReadyInSlice(istiod)
+			if err := c.Create(t.Context(), istiod); err != nil {
+				t.Fatal(err)
+			}
+		}
+		controller := true
+		workload := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "app"}}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: "workload-0", Namespace: "app",
+			Labels: map[string]string{istioTLSModeLabel: "istio"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "StatefulSet", Name: workload.Name, UID: "workload", Controller: &controller,
+			}},
+		}}
+		if err := c.Create(t.Context(), workload); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Create(t.Context(), pod); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Management and cluster-b still have intermediates under a different root.
+	oldRoot, oldRootPEM, oldKey := testCA(t, env.now.Add(-48*time.Hour), env.now.Add(-time.Hour), nil, nil)
+	oldIntermediate, oldIntermediatePEM, oldIntermediateKey := testCA(t, env.now.Add(-24*time.Hour), env.now.Add(24*time.Hour), oldRoot, oldKey)
+	fulfillCertificateSecret(t, env.mgmtClient, env.mgmtCACert, oldIntermediatePEM, oldRootPEM)
+	fulfillCertificateSecret(t, env.mgmtClient, env.childB.caCert, oldIntermediatePEM, oldRootPEM)
+	env.childB.online = false
+	markClusterMCSDeployed(t, env.mgmtClient, env.childB.cd, false)
+	annotateBundleSecret(t, env.mgmtClient, CAExpiredChainRecoveryAnnotation, token)
+
+	reconcile := func() {
+		t.Helper()
+		mustReconcile(t, mgr)
+		markDeploymentsReadyOnClient(t, env.mgmtClient)
+		markDeploymentsReadyOnClient(t, env.childA.k8sClient)
+		markDeploymentsReadyOnClient(t, env.childB.k8sClient)
+	}
+	assertWorkloadToken := func(c client.Client, want string) {
+		t.Helper()
+		workload := new(appsv1.StatefulSet)
+		if err := c.Get(t.Context(), types.NamespacedName{Name: "workload", Namespace: "app"}, workload); err != nil {
+			t.Fatal(err)
+		}
+		if got := workload.Spec.Template.Annotations[caRecoveryRestartPodAnnotation]; got != want {
+			t.Fatalf("workload recovery token = %q, want %q", got, want)
+		}
+	}
+
+	for range 4 {
+		reconcile()
+	}
+	assertWorkloadToken(env.childA.k8sClient, token)
+	assertWorkloadToken(env.mgmtClient, "")
+	assertWorkloadToken(env.childB.k8sClient, "")
+	assertRotationPhase(t, env.mgmtClient, PhaseExpiredChainRecovery)
+	if got := getBundleSecret(t, env.mgmtClient).Annotations[CAExpiredChainRecoveryHandledAnnotation]; got != "" {
+		t.Fatalf("recovery was completed with blocked targets: %q", got)
+	}
+	if message := getBundleSecret(t, env.mgmtClient).Annotations[CARotationMessageAnnotation]; !strings.Contains(message, env.childB.cd.Name) {
+		t.Fatalf("recovery status does not identify the blocked member: %q", message)
+	}
+
+	// Management can recover after its own chain is fixed, without waiting for cluster-b.
+	fulfillCertificateSecret(t, env.mgmtClient, env.mgmtCACert, env.mgmtIntPEM, env.rootPEM)
+	fulfillLeafOnClient(t, env.mgmtClient, env.istiodCert, env.now, oldIntermediate, oldIntermediateKey)
+	mgr = env.newManager()
+	for range 2 {
+		reconcile()
+	}
+	assertWorkloadToken(env.mgmtClient, "")
+	assertIssuingOnClient(t, env.mgmtClient, istio.IstiodCertificateName, true)
+	fulfillLeafOnClient(t, env.mgmtClient, env.istiodCert, env.now, env.mgmtInt, env.mgmtIntKey)
+	for range 4 {
+		reconcile()
+	}
+	assertWorkloadToken(env.mgmtClient, token)
+	assertWorkloadToken(env.childA.k8sClient, token)
+	assertWorkloadToken(env.childB.k8sClient, "")
+	if got := getBundleSecret(t, env.mgmtClient).Annotations[CAExpiredChainRecoveryHandledAnnotation]; got != "" {
+		t.Fatalf("recovery was completed while cluster-b was offline: %q", got)
+	}
+
+	// A reachable member still must not restart before its intermediate migrates.
+	env.childB.online = true
+	markClusterMCSDeployed(t, env.mgmtClient, env.childB.cd, true)
+	for range 2 {
+		reconcile()
+	}
+	assertWorkloadToken(env.childB.k8sClient, "")
+	assertIssuingOnClient(t, env.mgmtClient, env.childB.caCert.Name, true)
+
+	// The returning member completes recovery and only then clears the aggregate trigger.
+	fulfillCertificateSecret(t, env.mgmtClient, env.childB.caCert, env.childB.caSecret.Data[corev1.TLSCertKey], env.rootPEM)
+	reconcile()
+	markClusterMCSDeployed(t, env.mgmtClient, env.childB.cd, true)
+	for range 5 {
+		reconcile()
+	}
+	assertWorkloadToken(env.childB.k8sClient, token)
+	if got := getBundleSecret(t, env.mgmtClient).Annotations[CAExpiredChainRecoveryHandledAnnotation]; got != token {
+		t.Fatalf("recovery handled token = %q, want %q", got, token)
+	}
+	assertRotationPhase(t, env.mgmtClient, PhaseComplete)
+}
+
+func TestChildLeafRecoveryRequiresCurrentSignerWithoutIstiodCertificate(t *testing.T) {
+	env := setupManualRotationEnv(t)
+	mgr := env.newManager()
+	oldRoot, oldRootPEM, oldKey := testCA(t, env.now.Add(-48*time.Hour), env.now.Add(-time.Hour), nil, nil)
+	_, oldIntermediatePEM, _ := testCA(t, env.now.Add(-24*time.Hour), env.now.Add(24*time.Hour), oldRoot, oldKey)
+	fulfillCertificateSecret(t, env.mgmtClient, env.childA.caCert, oldIntermediatePEM, oldRootPEM)
+	if err := mgr.propagation.TryCreate(t.Context(), env.childA.cd); err != nil {
+		t.Fatal(err)
+	}
+	markClusterMCSDeployed(t, env.mgmtClient, env.childA.cd, true)
+	if err := env.childA.k8sClient.Delete(t.Context(), env.childA.istiodCert); err != nil {
+		t.Fatal(err)
+	}
+
+	bundle := getBundleSecret(t, env.mgmtClient)
+	done, wait, _, err := mgr.reconcileChildLeafTrigger(
+		t.Context(), env.childA.cd, "", caRecoveryLeavesHandledAnnotation, "recovery",
+		[]*x509.Certificate{env.root}, hash.SHA256Hex(bundle.Data[istio.RootCertPEMKey]), env.now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done || !strings.Contains(wait, "intermediate CA") {
+		t.Fatalf("expected to wait for a current signer, got done=%v wait=%q", done, wait)
+	}
+	if got := getClusterMCSForTest(t, env.mgmtClient, env.childA.cd).Annotations[caRecoveryLeavesHandledAnnotation]; got != "" {
+		t.Fatalf("recorded leaf recovery with an expired signer: %q", got)
+	}
+}
+
+func TestExpiredChainRecoveryRemainsPendingForManualWorkloadRestart(t *testing.T) {
+	env := setupManualRotationEnv(t)
+	mgr := env.newManager()
+	const token = "recovery-manual"
+	controller := true
+	workload := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "manual", Namespace: "app"},
+		Spec:       appsv1.StatefulSetSpec{UpdateStrategy: appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType}},
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "manual-0", Namespace: "app",
+		Labels: map[string]string{istioTLSModeLabel: "istio"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: workload.Name, UID: "manual", Controller: &controller,
+		}},
+	}}
+	for _, obj := range []client.Object{workload, pod} {
+		if err := env.mgmtClient.Create(t.Context(), obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, child := range []*manualRotationChildFixture{env.childA, env.childB} {
+		mcs := getClusterMCSForTest(t, env.mgmtClient, child.cd)
+		mcs.Annotations[caRecoveryLeavesHandledAnnotation] = token
+		mcs.Annotations[caRecoveryWorkloadsHandledAnnotation] = token
+		if err := env.mgmtClient.Update(t.Context(), mcs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	annotateBundleSecret(t, env.mgmtClient, CAExpiredChainRecoveryAnnotation, token)
+	for range 3 {
+		mustReconcile(t, mgr)
+		markDeploymentsReadyOnClient(t, env.mgmtClient)
+	}
+	bundle := getBundleSecret(t, env.mgmtClient)
+	assertRotationPhase(t, env.mgmtClient, PhaseExpiredChainRecovery)
+	if bundle.Annotations[caRecoveryWorkloadsHandledAnnotation] != "" || bundle.Annotations[CAExpiredChainRecoveryHandledAnnotation] != "" {
+		t.Fatal("recovery was marked handled before the OnDelete pod restarted")
+	}
+	if message := bundle.Annotations[CARotationMessageAnnotation]; !strings.Contains(message, "manual-0") || !strings.Contains(message, "manually restart") {
+		t.Fatalf("missing actionable pod restart blocker: %q", message)
+	}
+
+	currentPod := new(corev1.Pod)
+	if err := env.mgmtClient.Get(t.Context(), client.ObjectKeyFromObject(pod), currentPod); err != nil {
+		t.Fatal(err)
+	}
+	currentPod.Annotations = map[string]string{caRecoveryRestartPodAnnotation: token}
+	if err := env.mgmtClient.Update(t.Context(), currentPod); err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, mgr)
+	bundle = getBundleSecret(t, env.mgmtClient)
+	if bundle.Annotations[caRecoveryWorkloadsHandledAnnotation] != token || bundle.Annotations[CAExpiredChainRecoveryHandledAnnotation] != token {
+		t.Fatal("recovery was not completed after the pod picked up the updated template")
+	}
+}
+
+func TestChildControlPlaneErrorsDoNotBlockLeafRotation(t *testing.T) {
+	for _, failList := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failList=%t", failList), func(t *testing.T) {
+			env := setupManualRotationEnv(t)
+			original := env.childA.k8sClient
+			env.childA.k8sClient = &failingControlPlaneClient{Client: original, failList: failList}
+			mgr := env.newManager()
+			const token = "all:leaf-api-error"
+			annotateBundleSecret(t, env.mgmtClient, CARotateLeafAnnotation, token)
+
+			mustReconcile(t, mgr)
+			assertIssuingOnClient(t, env.childB.k8sClient, istio.IstiodCertificateName, true)
+			assertRotationPhase(t, env.mgmtClient, PhaseLeafRotation)
+			bundle := getBundleSecret(t, env.mgmtClient)
+			if message := bundle.Annotations[CARotationMessageAnnotation]; !strings.Contains(message, "cluster kcm-system/cluster-a") || !strings.Contains(message, "simulated API failure") {
+				t.Fatalf("missing child API blocker: %q", message)
+			}
+			if bundle.Annotations[CARotateLeafHandledAnnotation] == token {
+				t.Fatal("leaf rotation completed while cluster-a was blocked")
+			}
+
+			fulfillLeafOnClient(t, env.mgmtClient, env.istiodCert, env.now, env.mgmtInt, env.mgmtIntKey)
+			fulfillLeafOnClient(t, env.childB.k8sClient, env.childB.istiodCert, env.now, env.childB.intCert, env.childB.intKey)
+			markDeploymentsReadyOnClient(t, env.mgmtClient)
+			markDeploymentsReadyOnClient(t, env.childB.k8sClient)
+			env.childA.k8sClient = original
+			mustReconcile(t, mgr)
+			assertIssuingOnClient(t, original, istio.IstiodCertificateName, true)
+			fulfillLeafOnClient(t, original, env.childA.istiodCert, env.now, env.childA.intCert, env.childA.intKey)
+			markDeploymentsReadyOnClient(t, original)
+			mustReconcile(t, mgr)
+			if got := getBundleSecret(t, env.mgmtClient).Annotations[CARotateLeafHandledAnnotation]; got != token {
+				t.Fatalf("leaf rotation handled token = %q, want %q", got, token)
+			}
+		})
+	}
+}
+
+func TestChildControlPlaneErrorsDoNotBlockIntermediateRotation(t *testing.T) {
+	for _, failList := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failList=%t", failList), func(t *testing.T) {
+			env := setupManualRotationEnv(t)
+			mgr := env.newManager()
+			const token = "all:intermediate-api-error"
+			annotateBundleSecret(t, env.mgmtClient, CARotateIntermediateAnnotation, token)
+			mustReconcile(t, mgr)
+
+			newMgmt, newMgmtPEM, newMgmtKey := testCA(t, env.now, env.now.Add(90*24*time.Hour), env.root, env.rootKey)
+			fulfillCertificateSecret(t, env.mgmtClient, env.mgmtCACert, newMgmtPEM, env.rootPEM)
+			for _, child := range []*manualRotationChildFixture{env.childA, env.childB} {
+				newInt, newIntPEM, newIntKey := testCA(t, env.now, env.now.Add(90*24*time.Hour), env.root, env.rootKey)
+				fulfillCertificateSecret(t, env.mgmtClient, child.caCert, newIntPEM, env.rootPEM)
+				child.intCert, child.intKey = newInt, newIntKey
+			}
+			mustReconcile(t, mgr)
+			markClusterMCSDeployed(t, env.mgmtClient, env.childA.cd, true)
+			markClusterMCSDeployed(t, env.mgmtClient, env.childB.cd, true)
+			fulfillLeafOnClient(t, env.mgmtClient, env.istiodCert, env.now, newMgmt, newMgmtKey)
+			markDeploymentsReadyOnClient(t, env.mgmtClient)
+
+			original := env.childA.k8sClient
+			env.childA.k8sClient = &failingControlPlaneClient{Client: original, failList: failList}
+			mustReconcile(t, mgr)
+			assertIssuingOnClient(t, env.childB.k8sClient, istio.IstiodCertificateName, true)
+			assertRotationPhase(t, env.mgmtClient, PhaseIntermediateReissuance)
+			bundle := getBundleSecret(t, env.mgmtClient)
+			if message := bundle.Annotations[CARotationMessageAnnotation]; !strings.Contains(message, "cluster kcm-system/cluster-a") || !strings.Contains(message, "simulated API failure") {
+				t.Fatalf("missing child API blocker: %q", message)
+			}
+			if bundle.Annotations[CARotateIntermediateHandledAnnotation] == token {
+				t.Fatal("intermediate rotation completed while cluster-a was blocked")
+			}
+
+			fulfillLeafOnClient(t, env.childB.k8sClient, env.childB.istiodCert, env.now, env.childB.intCert, env.childB.intKey)
+			markDeploymentsReadyOnClient(t, env.childB.k8sClient)
+			env.childA.k8sClient = original
+			mustReconcile(t, mgr)
+			assertIssuingOnClient(t, original, istio.IstiodCertificateName, true)
+			fulfillLeafOnClient(t, original, env.childA.istiodCert, env.now, env.childA.intCert, env.childA.intKey)
+			markDeploymentsReadyOnClient(t, original)
+			mustReconcile(t, mgr)
+			if got := getBundleSecret(t, env.mgmtClient).Annotations[CARotateIntermediateHandledAnnotation]; got != token {
+				t.Fatalf("intermediate rotation handled token = %q, want %q", got, token)
+			}
+		})
+	}
+}
+
+func TestChildControlPlaneErrorDoesNotBlockExpiredRecovery(t *testing.T) {
+	env := setupManualRotationEnv(t)
+	original := env.childA.k8sClient
+	env.childA.k8sClient = &failingControlPlaneClient{Client: original}
+	for _, c := range []client.Client{original, env.childB.k8sClient} {
+		_, istiod := testControlPlaneDeployments()
+		markDeploymentsReadyInSlice(istiod)
+		if err := c.Create(t.Context(), istiod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mgr := env.newManager()
+	const token = "recovery-api-error"
+	annotateBundleSecret(t, env.mgmtClient, CAExpiredChainRecoveryAnnotation, token)
+	for range 4 {
+		mustReconcile(t, mgr)
+		markDeploymentsReadyOnClient(t, env.mgmtClient)
+		markDeploymentsReadyOnClient(t, env.childB.k8sClient)
+	}
+	assertRotationPhase(t, env.mgmtClient, PhaseExpiredChainRecovery)
+	bundle := getBundleSecret(t, env.mgmtClient)
+	if message := bundle.Annotations[CARotationMessageAnnotation]; !strings.Contains(message, "cluster kcm-system/cluster-a") || !strings.Contains(message, "simulated API failure") {
+		t.Fatalf("missing child API blocker: %q", message)
+	}
+	if bundle.Annotations[CAExpiredChainRecoveryHandledAnnotation] == token {
+		t.Fatal("recovery completed while cluster-a was blocked")
+	}
+	if got := getClusterMCSForTest(t, env.mgmtClient, env.childB.cd).Annotations[caRecoveryWorkloadsHandledAnnotation]; got != token {
+		t.Fatalf("healthy cluster recovery token = %q, want %q", got, token)
+	}
+	env.childA.k8sClient = original
+	for range 4 {
+		mustReconcile(t, mgr)
+		markDeploymentsReadyOnClient(t, original)
+	}
+	if got := getBundleSecret(t, env.mgmtClient).Annotations[CAExpiredChainRecoveryHandledAnnotation]; got != token {
+		t.Fatalf("recovery handled token = %q, want %q", got, token)
+	}
+}
+
+func TestChildControlPlaneErrorDoesNotBlockRootLeafRefresh(t *testing.T) {
+	env := setupManualRotationEnv(t)
+	original := env.childA.k8sClient
+	env.childA.k8sClient = &failingControlPlaneClient{Client: original}
+	mgr := env.newManager()
+	secret := getBundleSecret(t, env.mgmtClient)
+	bundle := &trustBundleState{secret: secret, hash: hash.SHA256Hex(secret.Data[istio.RootCertPEMKey])}
+	clusters, err := mgr.reconcileClusterPropagation(t.Context(), bundle.hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const token = "root-api-error"
+	for range 2 {
+		state, err := mgr.completeManualRootChildLeaves(t.Context(), token, env.root, bundle, clusters, env.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !state.active || !strings.Contains(state.message, "cluster kcm-system/cluster-a") || !strings.Contains(state.message, "simulated API failure") {
+			t.Fatalf("missing child API blocker: %+v", state)
+		}
+		markDeploymentsReadyOnClient(t, env.childB.k8sClient)
+	}
+	if got := getClusterMCSForTest(t, env.mgmtClient, env.childB.cd).Annotations[caRotateBundleRootHandledAnnotation]; got != token {
+		t.Fatalf("healthy child root leaf token = %q, want %q", got, token)
+	}
+	env.childA.k8sClient = original
+	for range 2 {
+		if _, err := mgr.completeManualRootChildLeaves(t.Context(), token, env.root, bundle, clusters, env.now); err != nil {
+			t.Fatal(err)
+		}
+		markDeploymentsReadyOnClient(t, original)
+	}
+	state, err := mgr.completeManualRootChildLeaves(t.Context(), token, env.root, bundle, clusters, env.now)
+	if err != nil || state.active {
+		t.Fatalf("expected root leaf refresh to finish after reconnection: state=%+v err=%v", state, err)
+	}
+}
+
+func TestManagementControlPlaneErrorIsReturned(t *testing.T) {
+	t.Run("leaf", func(t *testing.T) {
+		env := setupManualRotationEnv(t)
+		mgr := env.newManager()
+		mgr.client = &failingControlPlaneClient{Client: env.mgmtClient}
+		bundle := &trustBundleState{secret: getBundleSecret(t, env.mgmtClient)}
+		_, _, _, err := mgr.reconcileManagementLeafTrigger(t.Context(), "management:error", []*x509.Certificate{env.mgmtInt}, []*x509.Certificate{env.root}, bundle, env.now)
+		if err == nil || !strings.Contains(err.Error(), "simulated API failure") {
+			t.Fatalf("management API error was not returned: %v", err)
+		}
+	})
+	t.Run("intermediate", func(t *testing.T) {
+		env := setupManualRotationEnv(t)
+		mgr := env.newManager()
+		bundle := &trustBundleState{secret: getBundleSecret(t, env.mgmtClient)}
+		roots := []*x509.Certificate{env.root}
+		if _, _, _, err := mgr.reconcileManagementIntermediateTrigger(t.Context(), "management:error", roots, bundle, env.now); err != nil {
+			t.Fatal(err)
+		}
+		_, newIntPEM, _ := testCA(t, env.now, env.now.Add(90*24*time.Hour), env.root, env.rootKey)
+		fulfillCertificateSecret(t, env.mgmtClient, env.mgmtCACert, newIntPEM, env.rootPEM)
+		mgr.client = &failingControlPlaneClient{Client: env.mgmtClient}
+		_, _, _, err := mgr.reconcileManagementIntermediateTrigger(t.Context(), "management:error", roots, bundle, env.now)
+		if err == nil || !strings.Contains(err.Error(), "simulated API failure") {
+			t.Fatalf("management API error was not returned: %v", err)
+		}
+	})
 }
 
 func TestManualLeafRotations(t *testing.T) {

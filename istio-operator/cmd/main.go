@@ -225,7 +225,7 @@ func main() {
 	record.InitFromRecorder(mgr.GetEventRecorder("istio-operator"))
 	// Reuse managers so cluster reconciliation and CA rollover observe the same
 	// certificate policy and propagation state.
-	istioCertManager := cert.NewWithSettings(mgr.GetClient(), certificateSettings)
+	istioCertManager := cert.NewWithSettings(mgr.GetClient(), certificateSettings).WithRootCAManaged(rootCAManaged)
 	remoteSecretPropagationManager := multicluster.New(mgr.GetClient())
 	caRotationManager := controller.NewCARotationManager(
 		mgr.GetClient(),

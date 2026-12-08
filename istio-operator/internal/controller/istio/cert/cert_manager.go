@@ -43,8 +43,9 @@ const (
 
 // CertManager creates, updates, and renews operator-managed Istio certificates.
 type CertManager struct {
-	k8sClient client.Client
-	settings  CertificateSettings
+	k8sClient     client.Client
+	settings      CertificateSettings
+	rootCAManaged bool
 }
 
 // CertificateSettings defines the CA and leaf lifetimes used by managed
@@ -94,9 +95,16 @@ func New(client client.Client) *CertManager {
 // NewWithSettings constructs a CertManager using the supplied lifetime policy.
 func NewWithSettings(client client.Client, settings CertificateSettings) *CertManager {
 	return &CertManager{
-		k8sClient: client,
-		settings:  settings,
+		k8sClient:     client,
+		settings:      settings,
+		rootCAManaged: true,
 	}
+}
+
+// WithRootCAManaged configures whether the local managed-root signing checks apply.
+func (cm *CertManager) WithRootCAManaged(managed bool) *CertManager {
+	cm.rootCAManaged = managed
+	return cm
 }
 
 // TryCreateForCluster reconciles the Istio intermediate CA certificate for the given cluster
@@ -229,12 +237,6 @@ func applyManagedCertificatePolicy(current, desired *cmv1.Certificate) bool {
 	if current.Spec.PrivateKey == nil {
 		current.Spec.PrivateKey = desired.Spec.PrivateKey.DeepCopy()
 	} else {
-		if current.Spec.PrivateKey.Algorithm == "" {
-			current.Spec.PrivateKey.Algorithm = desired.Spec.PrivateKey.Algorithm
-		}
-		if current.Spec.PrivateKey.Size == 0 {
-			current.Spec.PrivateKey.Size = desired.Spec.PrivateKey.Size
-		}
 		current.Spec.PrivateKey.RotationPolicy = desired.Spec.PrivateKey.RotationPolicy
 	}
 
@@ -362,9 +364,11 @@ func (cm *CertManager) validateRenewalLifetime(ctx context.Context, certificate 
 	return cm.validateRootCanSign(ctx, requestedDuration)
 }
 
-// validateRootCanSign ensures the active root is valid long enough to sign a
-// certificate for the requested duration.
+// validateRootCanSign checks the managed root; external issuers own their signing policy.
 func (cm *CertManager) validateRootCanSign(ctx context.Context, requestedDuration time.Duration) error {
+	if !cm.rootCAManaged {
+		return nil
+	}
 	rootSecret := new(corev1.Secret)
 	if err := cm.k8sClient.Get(ctx, types.NamespacedName{
 		Name:      istio.RootCASecretName(),

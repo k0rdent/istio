@@ -5,6 +5,8 @@
     {{- $customRegistry = $global.registry }}
   {{- end }}
   {{- $version := .Chart.Version | replace "." "-" }}
+  {{- $csrRootFile := index .Values "cert-manager-istio-csr" "app" "tls" "rootCAFile" | default "" }}
+  {{- $useRootBundle := or (and .Values.rootCA.enabled .Values.operator.enabled) (and .Values.rootCA.externalBundleProvided (eq $csrRootFile "/etc/cert-manager/ca/root-cert.pem")) }}
 apiVersion: k0rdent.mirantis.com/v1beta1
 kind: MultiClusterService
 metadata:
@@ -26,6 +28,7 @@ spec:
             enabled: false
           rootCA:
             enabled: false
+            externalBundleProvided: {{ $useRootBundle }}
           isManagement: false
           intermediateCA:
             certificate: false
@@ -57,7 +60,11 @@ spec:
                 readOnly: true
             app:
               tls:
+                {{- if $useRootBundle }}
                 rootCAFile: /etc/cert-manager/ca/root-cert.pem
+                {{- else }}
+                rootCAFile: ""
+                {{- end }}
                 certificateDuration: {{ index $.Values "cert-manager-istio-csr" "app" "server" "maxCertificateDuration" | quote }}
               certmanager:
                 issuer:

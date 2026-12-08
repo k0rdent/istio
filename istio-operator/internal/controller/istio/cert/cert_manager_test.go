@@ -9,20 +9,25 @@ import (
 	"encoding/pem"
 	stderrors "errors"
 	"math/big"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	kcmv1beta1 "github.com/K0rdent/kcm/api/v1beta1"
 	cmapiutil "github.com/cert-manager/cert-manager/pkg/api/util"
 	cmv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmetav1 "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	"github.com/k0rdent/istio/istio-operator/internal/controller/istio"
+	"github.com/k0rdent/istio/istio-operator/internal/controller/record"
 	"github.com/k0rdent/istio/istio-operator/internal/labels"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -112,6 +117,109 @@ func TestTryCreateForClusterWaitsForRootActivationWhenStagedRootIsValid(t *testi
 		TryCreateForCluster(t.Context(), "cluster-a", "kcm-system")
 	if err == nil || stderrors.Is(err, ErrWaitingForRootActivation) {
 		t.Fatalf("expected a hard error when the staged root cannot sign, got %v", err)
+	}
+}
+
+func TestExternalIssuerCreatesUpdatesAndRenewsIntermediate(t *testing.T) {
+	istio.IstioSystemNamespace = testIstioNamespace
+	istio.IstioReleaseName = testIstioReleaseName
+	oldRecorder := record.DefaultRecorder
+	record.DefaultRecorder = new(events.FakeRecorder)
+	t.Cleanup(func() { record.DefaultRecorder = oldRecorder })
+	for _, tc := range []struct {
+		name    string
+		config  cmv1.IssuerConfig
+		objects func(*testing.T) []client.Object
+	}{
+		{
+			name:   "CA issuer with differently named secret",
+			config: cmv1.IssuerConfig{CA: &cmv1.CAIssuer{SecretName: "external-signing-ca"}},
+			objects: func(t *testing.T) []client.Object {
+				secret := testRootSecret(t, 365*24*time.Hour)
+				secret.Name = "external-signing-ca"
+				return []client.Object{secret}
+			},
+		},
+		{
+			name:    "remote vault issuer without local root",
+			config:  cmv1.IssuerConfig{Vault: &cmv1.VaultIssuer{Server: "https://vault.example.test", Path: "pki/sign/istio"}},
+			objects: func(*testing.T) []client.Object { return nil },
+		},
+		{
+			name:   "remote issuer ignores stale managed root",
+			config: cmv1.IssuerConfig{Vault: &cmv1.VaultIssuer{Server: "https://vault.example.test", Path: "pki/sign/istio"}},
+			objects: func(t *testing.T) []client.Object {
+				return []client.Object{testRootSecret(t, -time.Hour)}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issuer := &cmv1.Issuer{
+				ObjectMeta: metav1.ObjectMeta{Name: istio.RootCAIssuerName(), Namespace: testIstioNamespace},
+				Spec:       cmv1.IssuerSpec{IssuerConfig: tc.config},
+			}
+			objects := append(tc.objects(t), issuer)
+			k8sClient := newCertManagerTestClient(t, objects...)
+			manager := New(k8sClient).WithRootCAManaged(false)
+			key := types.NamespacedName{Name: GetCertName("cluster-a", "kcm-system"), Namespace: testIstioNamespace}
+
+			cluster := &kcmv1beta1.ClusterDeployment{ObjectMeta: metav1.ObjectMeta{Name: "cluster-a", Namespace: "kcm-system"}}
+			if err := manager.TryCreate(t.Context(), cluster); err != nil {
+				t.Fatalf("external issuer could not create intermediate: %v", err)
+			}
+			created := new(cmv1.Certificate)
+			if err := k8sClient.Get(t.Context(), key, created); err != nil {
+				t.Fatal(err)
+			}
+			if created.Spec.IssuerRef.Name != issuer.Name || created.Spec.IssuerRef.Kind != "Issuer" || created.Spec.IssuerRef.Group != "cert-manager.io" {
+				t.Fatalf("created certificate references wrong issuer: %+v", created.Spec.IssuerRef)
+			}
+
+			manager.settings.IntermediateDuration = 120 * 24 * time.Hour
+			if err := manager.TryCreateForCluster(t.Context(), "cluster-a", "kcm-system"); err != nil {
+				t.Fatalf("external issuer could not update intermediate policy: %v", err)
+			}
+			updated := new(cmv1.Certificate)
+			if err := k8sClient.Get(t.Context(), key, updated); err != nil {
+				t.Fatal(err)
+			}
+			if updated.Spec.Duration == nil || updated.Spec.Duration.Duration != manager.settings.IntermediateDuration {
+				t.Fatalf("intermediate duration was not updated: %v", updated.Spec.Duration)
+			}
+			if err := manager.RenewManagedCertificate(t.Context(), key.Name); err != nil {
+				t.Fatalf("external issuer could not renew intermediate: %v", err)
+			}
+			if err := k8sClient.Get(t.Context(), key, updated); err != nil {
+				t.Fatal(err)
+			}
+			if !cmapiutil.CertificateHasCondition(updated, cmv1.CertificateCondition{
+				Type: cmv1.CertificateConditionIssuing, Status: cmmetav1.ConditionTrue,
+			}) {
+				t.Fatal("external issuer renewal was not requested")
+			}
+			gotIssuer := new(cmv1.Issuer)
+			if err := k8sClient.Get(t.Context(), client.ObjectKeyFromObject(issuer), gotIssuer); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(gotIssuer.Spec, issuer.Spec) {
+				t.Fatal("external issuer was modified")
+			}
+		})
+	}
+}
+
+func TestManagedRootStillRequiresSigningSecret(t *testing.T) {
+	istio.IstioSystemNamespace = testIstioNamespace
+	istio.IstioReleaseName = testIstioReleaseName
+	k8sClient := newCertManagerTestClient(t)
+	err := New(k8sClient).TryCreateForCluster(t.Context(), "cluster-a", "kcm-system")
+	if err == nil || !strings.Contains(err.Error(), "failed to read current Istio root CA") {
+		t.Fatalf("expected a missing managed-root error, got %v", err)
+	}
+	certificate := new(cmv1.Certificate)
+	err = k8sClient.Get(t.Context(), types.NamespacedName{Name: GetCertName("cluster-a", "kcm-system"), Namespace: testIstioNamespace}, certificate)
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("expected no certificate to be created, got %v", err)
 	}
 }
 

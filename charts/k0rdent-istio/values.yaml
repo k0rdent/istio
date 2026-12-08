@@ -85,7 +85,12 @@ telemetry:
 
 rootCA:
   # -- Enable creation of the root certificate authority
+  # With operator.enabled=false, cert-manager writes directly to the active root Secret;
+  # coordinated root rollover and trust-bundle management require the operator.
   enabled: true
+  # -- Set true when supplying k0rdent-istio-root-bundle externally rather than
+  # relying on the managed-root operator to create it.
+  externalBundleProvided: false
   # -- Root CA lifetime in hours. Renewing one year before expiry leaves time to roll intermediates.
   durationHours: 87600
   # -- Root renewal window in hours; must exceed the intermediate CA lifetime.

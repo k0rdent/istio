@@ -114,6 +114,8 @@ type clusterPropagationState struct {
 // certificate migration progress for the current root.
 type certificateMigrationState struct {
 	allMigrated  bool                // True only when every managed intermediate and leaf is current.
+	localReady   bool                // Management intermediates and control-plane leaves are current.
+	memberReady  map[string]bool     // Per-member intermediates and propagation are current.
 	localSigners []*x509.Certificate // Valid management-cluster intermediates for leaf verification.
 	blockers     []string            // Certificates requiring owner action or waiting on issuance.
 }
@@ -893,12 +895,18 @@ func (m *CARotationManager) reconcileCertificates(
 		return nil, err
 	}
 
-	state := &certificateMigrationState{allMigrated: true}
+	state := &certificateMigrationState{allMigrated: true, memberReady: make(map[string]bool, len(clusterState.deployments))}
+	for i := range clusterState.deployments {
+		cd := &clusterState.deployments[i]
+		key := clusterKey(cd.Namespace, cd.Name)
+		state.memberReady[key] = clusterState.ready[key]
+	}
 	localIntermediatesReady := true
 
 	for i := range intermediates {
 		certificate := &intermediates[i]
 		isLocal := m.isLocalCertificate(certificate)
+		cd := clusterDeploymentForCertificate(clusterState.deployments, certificate)
 
 		intermediate, blocker, err := m.readIssuedCertificate(ctx, certificate)
 		if err != nil {
@@ -908,6 +916,8 @@ func (m *CARotationManager) reconcileCertificates(
 			state.allMigrated = false
 			if isLocal {
 				localIntermediatesReady = false
+			} else if cd != nil {
+				state.memberReady[clusterKey(cd.Namespace, cd.Name)] = false
 			}
 			state.blockers = append(state.blockers, blocker)
 			continue
@@ -918,7 +928,6 @@ func (m *CARotationManager) reconcileCertificates(
 				state.localSigners = append(state.localSigners, intermediate)
 				continue
 			}
-			cd := clusterDeploymentForCertificate(clusterState.deployments, certificate)
 			if cd == nil || !clusterState.ready[clusterKey(cd.Namespace, cd.Name)] {
 				state.allMigrated = false
 			}
@@ -928,10 +937,13 @@ func (m *CARotationManager) reconcileCertificates(
 		state.allMigrated = false
 		if isLocal {
 			localIntermediatesReady = false
+		} else if cd != nil {
+			state.memberReady[clusterKey(cd.Namespace, cd.Name)] = false
 		}
 		m.reissueIntermediateIfReady(ctx, certificate, isLocal, bundle, clusterState, state)
 	}
 
+	state.localReady = localIntermediatesReady
 	if localIntermediatesReady && len(state.localSigners) > 0 {
 		if err := m.reconcileLocalControlPlaneLeafCerts(ctx, targetRoot, state, now); err != nil {
 			return nil, err
@@ -1031,6 +1043,7 @@ func (m *CARotationManager) reconcileLocalControlPlaneLeafCerts(
 	}
 	if !ready {
 		state.allMigrated = false
+		state.localReady = false
 	}
 	if blocker != "" {
 		state.blockers = append(state.blockers, blocker)

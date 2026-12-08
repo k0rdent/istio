@@ -233,6 +233,105 @@ func TestRestartInjectedWorkloadsRestartsOwnersOnce(t *testing.T) {
 	}
 }
 
+func TestRestartInjectedWorkloadsWaitsForOnDeleteAndPartitionedPods(t *testing.T) {
+	setupCARotationTestGlobals()
+	const token = "recovery-1"
+	controller := true
+	partition := int32(1)
+	zero := int32(0)
+	onDelete := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "ondelete", Namespace: "app"},
+		Spec:       appsv1.StatefulSetSpec{UpdateStrategy: appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType}},
+	}
+	partitioned := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "partitioned", Namespace: "app"},
+		Spec: appsv1.StatefulSetSpec{UpdateStrategy: appsv1.StatefulSetUpdateStrategy{
+			Type: appsv1.RollingUpdateStatefulSetStrategyType, RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &partition},
+		}},
+	}
+	daemon := &appsv1.DaemonSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "daemon", Namespace: "app"},
+		Spec:       appsv1.DaemonSetSpec{UpdateStrategy: appsv1.DaemonSetUpdateStrategy{Type: appsv1.OnDeleteDaemonSetStrategyType}},
+	}
+	rolling := &appsv1.DaemonSet{ObjectMeta: metav1.ObjectMeta{Name: "rolling", Namespace: "app"}}
+	unpartitioned := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "unpartitioned", Namespace: "app"},
+		Spec: appsv1.StatefulSetSpec{UpdateStrategy: appsv1.StatefulSetUpdateStrategy{
+			Type: appsv1.RollingUpdateStatefulSetStrategyType, RollingUpdate: &appsv1.RollingUpdateStatefulSetStrategy{Partition: &zero},
+		}},
+	}
+	pod := func(name, kind, owner string, updated bool) *corev1.Pod {
+		p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "app",
+			Labels:          map[string]string{istioTLSModeLabel: "istio"},
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: kind, Name: owner, UID: types.UID(owner), Controller: &controller}},
+		}}
+		if updated {
+			p.Annotations = map[string]string{caRecoveryRestartPodAnnotation: token}
+		}
+		return p
+	}
+	onDeletePod := pod("ondelete-0", "StatefulSet", onDelete.Name, false)
+	secondOnDeletePod := pod("ondelete-1", "StatefulSet", onDelete.Name, false)
+	partitionPod := pod("partitioned-0", "StatefulSet", partitioned.Name, false)
+	daemonPod := pod("daemon-a", "DaemonSet", daemon.Name, false)
+	updatedPod := pod("daemon-b", "DaemonSet", daemon.Name, true)
+	rollingPod := pod("rolling-a", "DaemonSet", rolling.Name, false)
+	unpartitionedPod := pod("unpartitioned-0", "StatefulSet", unpartitioned.Name, false)
+	k8sClient := newCARotationTestClient(t, onDelete, partitioned, daemon, rolling, unpartitioned,
+		onDeletePod, secondOnDeletePod, partitionPod, daemonPod, updatedPod, rollingPod, unpartitionedPod)
+
+	err := restartInjectedWorkloads(t.Context(), k8sClient, token)
+	if err == nil {
+		t.Fatal("expected a manual restart blocker")
+	}
+	for _, name := range []string{"ondelete-0", "ondelete-1", "partitioned-0", "daemon-a"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("blocker %q does not identify %s", err, name)
+		}
+	}
+	for _, name := range []string{"daemon-b", "rolling-a", "unpartitioned-0"} {
+		if strings.Contains(err.Error(), name) {
+			t.Errorf("blocker %q unexpectedly includes %s", err, name)
+		}
+	}
+	if !strings.Contains(err.Error(), "manually restart") {
+		t.Fatalf("blocker does not explain how to recover: %v", err)
+	}
+	for _, workload := range []client.Object{onDelete, partitioned, daemon, rolling, unpartitioned} {
+		if err := k8sClient.Get(t.Context(), client.ObjectKeyFromObject(workload), workload); err != nil {
+			t.Fatal(err)
+		}
+		var annotations map[string]string
+		switch w := workload.(type) {
+		case *appsv1.StatefulSet:
+			annotations = w.Spec.Template.Annotations
+		case *appsv1.DaemonSet:
+			annotations = w.Spec.Template.Annotations
+		}
+		if annotations[caRecoveryRestartPodAnnotation] != token {
+			t.Fatalf("workload %s was not patched", workload.GetName())
+		}
+	}
+	if err := restartInjectedWorkloads(t.Context(), k8sClient, token); err == nil {
+		t.Fatal("patched templates must not clear the blocker while old pods remain")
+	}
+
+	for _, p := range []*corev1.Pod{onDeletePod, secondOnDeletePod, partitionPod, daemonPod} {
+		current := new(corev1.Pod)
+		if err := k8sClient.Get(t.Context(), client.ObjectKeyFromObject(p), current); err != nil {
+			t.Fatal(err)
+		}
+		current.Annotations = map[string]string{caRecoveryRestartPodAnnotation: token}
+		if err := k8sClient.Update(t.Context(), current); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := restartInjectedWorkloads(t.Context(), k8sClient, token); err != nil {
+		t.Fatalf("expected recovery to resume after pods pick up the token: %v", err)
+	}
+}
+
 func TestCertificateChainsToRootChecksValidityWindow(t *testing.T) {
 	now := time.Now()
 	root, _, rootKey := testCA(t, now.Add(-time.Hour), now.Add(48*time.Hour), nil, nil)

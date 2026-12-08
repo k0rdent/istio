@@ -1,3 +1,7 @@
+{{- $csrRootFile := index .Values "cert-manager-istio-csr" "app" "tls" "rootCAFile" | default "" }}
+{{- if and .Values.certManagerIstioCsr.enabled (or (not .Values.rootCA.enabled) (not .Values.operator.enabled)) (not .Values.rootCA.externalBundleProvided) (eq $csrRootFile "/etc/cert-manager/ca/root-cert.pem") }}
+  {{- fail "the CSR root bundle is not created when rootCA.enabled=false or operator.enabled=false: supply Secret/k0rdent-istio-root-bundle and set rootCA.externalBundleProvided=true, or set cert-manager-istio-csr.app.tls.rootCAFile to an empty string for issuer root discovery" }}
+{{- end }}
 {{- if .Values.rootCA.enabled }}
 {{- $rootDuration := int .Values.rootCA.durationHours }}
 {{- $rootRenewBefore := int .Values.rootCA.renewBeforeHours }}
@@ -31,8 +35,12 @@ spec:
   subject:
     organizations:
       - Istio
+  {{- if .Values.operator.enabled }}
   # Keep the cert-manager output staged until the operator has distributed its public root.
   secretName: {{ .Chart.Name }}-root-next
+  {{- else }}
+  secretName: {{ .Chart.Name }}-root
+  {{- end }}
   privateKey:
     algorithm: ECDSA
     size: 256
