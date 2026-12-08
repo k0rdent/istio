@@ -56,6 +56,11 @@ spec:
         - "/operator"
         args:
         - "--management-cluster-name={{ $.Values.managementCluster.name }}"
+        - {{ printf "--intermediate-ca-duration=%dh" (int .Values.intermediateCA.durationHours) | quote }}
+        - {{ printf "--intermediate-ca-renew-before=%dh" (int .Values.intermediateCA.renewBeforeHours) | quote }}
+        - {{ printf "--maximum-leaf-certificate-duration=%v" (index .Values "cert-manager-istio-csr" "app" "server" "maxCertificateDuration") | quote }}
+        - "--root-ca-managed={{ .Values.rootCA.enabled }}"
+        - "--recover-expired-ca-chain={{ ne (toString .Values.rootCA.recoverExpiredChain) "false" }}"
         env:
           - name: "RELEASE_NAMESPACE"
             value: {{ .Release.Namespace }}

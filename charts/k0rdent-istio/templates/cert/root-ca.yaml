@@ -1,4 +1,13 @@
 {{- if .Values.rootCA.enabled }}
+{{- $rootDuration := int .Values.rootCA.durationHours }}
+{{- $rootRenewBefore := int .Values.rootCA.renewBeforeHours }}
+{{- $intermediateDuration := int .Values.intermediateCA.durationHours }}
+{{- if or (le $rootDuration 0) (le $rootRenewBefore 0) (ge $rootRenewBefore $rootDuration) }}
+  {{- fail "rootCA.durationHours and rootCA.renewBeforeHours must be positive, and renewBeforeHours must be less than durationHours" }}
+{{- end }}
+{{- if le $rootRenewBefore $intermediateDuration }}
+  {{- fail "rootCA.renewBeforeHours must exceed intermediateCA.durationHours to allow intermediate renewal before root expiry" }}
+{{- end }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Issuer
@@ -16,13 +25,18 @@ metadata:
 spec:
   isCA: true
   commonName: Root CA
+  duration: {{ printf "%dh" $rootDuration }}
+  renewBefore: {{ printf "%dh" $rootRenewBefore }}
+  renewBeforePercentage: null
   subject:
     organizations:
       - Istio
-  secretName: {{ .Chart.Name }}-root
+  # Keep the cert-manager output staged until the operator has distributed its public root.
+  secretName: {{ .Chart.Name }}-root-next
   privateKey:
     algorithm: ECDSA
     size: 256
+    rotationPolicy: Always
   issuerRef:
     name: {{ .Chart.Name }}-selfsigned-issuer
     kind: Issuer

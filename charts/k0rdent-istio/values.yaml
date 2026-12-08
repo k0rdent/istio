@@ -86,6 +86,13 @@ telemetry:
 rootCA:
   # -- Enable creation of the root certificate authority
   enabled: true
+  # -- Root CA lifetime in hours. Renewing one year before expiry leaves time to roll intermediates.
+  durationHours: 87600
+  # -- Root renewal window in hours; must exceed the intermediate CA lifetime.
+  renewBeforeHours: 8760
+  # -- Automatically replace a CA hierarchy whose root has already expired (for example after an outage),
+  # then restart Istio and sidecar-injected workloads. Set false to require the manual recovery procedure.
+  recoverExpiredChain: true
 
 intermediateCA:
   # -- Whether to issue an intermediate CA certificate
@@ -93,14 +100,29 @@ intermediateCA:
 
   # -- Whether to create an Issuer resource for this intermediate CA
   issuer: true
+  # -- Intermediate CA lifetime in hours
+  durationHours: 2160
+  # -- Intermediate CA renewal window in hours
+  renewBeforeHours: 720
 
 certManagerIstioCsr:
   # -- Enable installation of cert-manager-istio-csr. Set to false if it is already installed in the cluster.
   enabled: true
 
 cert-manager-istio-csr:
+  volumes:
+    - name: istio-root-ca-bundle
+      secret:
+        secretName: k0rdent-istio-root-bundle
+        optional: true
+  volumeMounts:
+    - mountPath: /etc/cert-manager/ca
+      name: istio-root-ca-bundle
+      readOnly: true
   app:
     tls:
+      # -- Public trust bundle maintained by the istio-operator during CA rollover
+      rootCAFile: /etc/cert-manager/ca/root-cert.pem
       # -- DNS names for the cert-manager Istio CSR service
       certificateDNSNames:
         - cert-manager-istio-csr.istio-system.svc
@@ -115,6 +137,8 @@ cert-manager-istio-csr:
     server:
       # -- Cluster ID used by the cert-manager Istio CSR server
       clusterID: management
+      # -- Maximum workload certificate lifetime used by the root-retirement safety window
+      maxCertificateDuration: 1h
 
 istiobase:
   # -- Enable installation of istio-base. Set to false if it is already installed in the cluster.

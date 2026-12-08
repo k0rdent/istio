@@ -1,6 +1,7 @@
 package hash
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"hash/adler32"
 	"hash/fnv"
@@ -46,4 +47,10 @@ func Fnv32a(str string) string {
 // Adler32sum computes Adler-32 checksum of the string.
 func Adler32sum(str string) string {
 	return fmt.Sprintf("%d", adler32.Checksum([]byte(str)))
+}
+
+// SHA256Hex returns the lowercase hexadecimal SHA-256 digest of data.
+func SHA256Hex(data []byte) string {
+	digest := sha256.Sum256(data)
+	return fmt.Sprintf("%x", digest)
 }
