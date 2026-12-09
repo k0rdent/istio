@@ -5,6 +5,8 @@
     {{- $customRegistry = $global.registry }}
   {{- end }}
   {{- $version := .Chart.Version | replace "." "-" }}
+  {{- $csrRootFile := index .Values "cert-manager-istio-csr" "app" "tls" "rootCAFile" | default "" }}
+  {{- $useRootBundle := or (and .Values.rootCA.enabled .Values.operator.enabled) (and .Values.rootCA.externalBundleProvided (eq $csrRootFile "/etc/cert-manager/ca/root-cert.pem")) }}
 apiVersion: k0rdent.mirantis.com/v1beta1
 kind: MultiClusterService
 metadata:
@@ -16,6 +18,7 @@ spec:
   dependsOn:
     - {{ .Chart.Name }}-cert-manager
   serviceSpec:
+    reload: true
     services:
       - name: k0rdent-istio
         namespace: {{ .Release.Namespace }}
@@ -25,10 +28,13 @@ spec:
             enabled: false
           rootCA:
             enabled: false
+            externalBundleProvided: {{ $useRootBundle }}
           isManagement: false
           intermediateCA:
             certificate: false
             issuer: true
+            durationHours: {{ $.Values.intermediateCA.durationHours }}
+            renewBeforeHours: {{ $.Values.intermediateCA.renewBeforeHours }}
           global:
           {{- with $customRegistry }}
             hub: {{ . }}/istio
@@ -43,10 +49,27 @@ spec:
             image:
               repository: {{ . }}/jetstack/cert-manager-istio-csr
           {{- end }}
+            volumes:
+              - name: istio-root-ca-bundle
+                secret:
+                  secretName: k0rdent-istio-root-bundle
+                  optional: true
+            volumeMounts:
+              - mountPath: /etc/cert-manager/ca
+                name: istio-root-ca-bundle
+                readOnly: true
             app:
+              tls:
+                {{- if $useRootBundle }}
+                rootCAFile: /etc/cert-manager/ca/root-cert.pem
+                {{- else }}
+                rootCAFile: ""
+                {{- end }}
+                certificateDuration: {{ index $.Values "cert-manager-istio-csr" "app" "server" "maxCertificateDuration" | quote }}
               certmanager:
                 issuer:
                   name: istio-ca-issuer-{{ `{{ printf "%s-%s" .Cluster.metadata.namespace .Cluster.metadata.name | adler32sum }}` }}
               server:
                 clusterID: {{ `{{ .Cluster.metadata.name }}` }}
+                maxCertificateDuration: {{ index $.Values "cert-manager-istio-csr" "app" "server" "maxCertificateDuration" | quote }}
 {{- end }}
