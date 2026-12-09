@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	stderrors "errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"time"
 
@@ -243,9 +244,7 @@ func applyManagedCertificatePolicy(current, desired *cmv1.Certificate) bool {
 	if current.Labels == nil {
 		current.Labels = make(map[string]string, len(desired.Labels))
 	}
-	for key, value := range desired.Labels {
-		current.Labels[key] = value
-	}
+	maps.Copy(current.Labels, desired.Labels)
 
 	return !reflect.DeepEqual(before.Spec, current.Spec) || !reflect.DeepEqual(before.Labels, current.Labels)
 }

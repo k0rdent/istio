@@ -64,6 +64,10 @@ helm template smoke "charts/k0rdent-istio" >"$main_render"
 
 grep -q -- "template: k0rdent-istio-propagation" "$main_render"
 
+repo_render="$(helm template smoke "charts/k0rdent-istio" -s templates/gateway/helm-repo.yaml)"
+grep -q -- "^  type: oci$" <<<"$repo_render"
+grep -q -- "^  url: oci://ghcr.io/istio/release/charts$" <<<"$repo_render"
+
 # Verify the root Certificate and Issuer use the correct Secrets with and without the operator.
 check_root_secrets() {
   local operator_enabled="$1"

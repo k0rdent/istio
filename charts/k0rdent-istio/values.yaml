@@ -236,7 +236,8 @@ istio:
     name: istio
     spec:
       interval: 10m
-      url: https://istio-release.storage.googleapis.com/charts
+      type: oci
+      url: oci://ghcr.io/istio/release/charts
 
 k0rdent-istio:
   # -- Repo of `istio-*` helm charts.
