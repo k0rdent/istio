@@ -37,11 +37,17 @@ jobs:
           go-version-file: istio-operator/go.mod
           cache-dependency-path: istio-operator/go.sum
       - id: kcm_release
-        uses: pozetroninc/github-action-get-latest-release@master
+        uses: actions/github-script@v9
         with:
-          owner: k0rdent
-          repo: kcm
-          excludes: prerelease, draft
+          # Latest release in this release branch's own line (release/v0.6.0 ships with kcm v1.10.x)
+          script: |
+            const line = { kcm: 'v1.10.', istio: 'v0.6.0' };
+            const repo = 'kcm';
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner: 'k0rdent', repo });
+            const latest = releases.find(r => !r.draft && !r.prerelease && r.tag_name.startsWith(line[repo]));
+            if (!latest) { core.setFailed(`no ${line[repo]} release of k0rdent/${repo}`); return; }
+            core.info(`${repo}: ${latest.tag_name}`);
+            core.setOutput('release', latest.tag_name);
       - name: Checkout KCM Latest Release repo
         uses: actions/checkout@v5
         with:

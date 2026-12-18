@@ -23,7 +23,7 @@ managementCluster:
 
 cert-manager:
   # -- ServiceTemplate name
-  template: cert-manager-v1-19-3
+  template: cert-manager-v1-19-6
 
 global:
   # -- Address of the Istio CSR service provided by cert-manager
@@ -202,7 +202,8 @@ istio:
     name: istio
     spec:
       interval: 10m
-      url: https://istio-release.storage.googleapis.com/charts
+      type: oci
+      url: oci://ghcr.io/istio/release/charts
 
 k0rdent-istio:
   # -- Repo of `istio-*` helm charts.
@@ -220,5 +221,5 @@ cert-manager-service-template:
     name: cert-manager
     spec:
       url: oci://quay.io/jetstack/charts
-  chart: cert-manager:v1.19.3
+  chart: cert-manager:v1.19.6
   namespace: kcm-system
