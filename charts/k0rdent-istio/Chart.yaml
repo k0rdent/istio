@@ -11,11 +11,11 @@ dependencies:
   - alias: istiobase
     name: base
     version: "1.25.3"
-    repository: "https://istio-release.storage.googleapis.com/charts"
+    repository: "oci://ghcr.io/istio/release/charts"
     condition: istiobase.enabled
   - name: istiod
     version: "1.25.3"
-    repository: "https://istio-release.storage.googleapis.com/charts"
+    repository: "oci://ghcr.io/istio/release/charts"
     condition: istiod.enabled
   - name: kgst
     condition: cert-manager-service-template.enabled

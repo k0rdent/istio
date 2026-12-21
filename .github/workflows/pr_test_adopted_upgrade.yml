@@ -20,11 +20,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: release
-        uses: pozetroninc/github-action-get-latest-release@master
+        uses: actions/github-script@v9
         with:
-          owner: k0rdent
-          repo: kcm
-          excludes: prerelease, draft
+          # Latest release in this release branch's own line (release/v0.6.0 ships with kcm v1.10.x)
+          script: |
+            const line = { kcm: 'v1.10.', istio: 'v0.6.0' };
+            const repo = 'kcm';
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner: 'k0rdent', repo });
+            const latest = releases.find(r => !r.draft && !r.prerelease && r.tag_name.startsWith(line[repo]));
+            if (!latest) { core.setFailed(`no ${line[repo]} release of k0rdent/${repo}`); return; }
+            core.info(`${repo}: ${latest.tag_name}`);
+            core.setOutput('release', latest.tag_name);
     outputs:
       version: ${{ steps.release.outputs.release }}
 
@@ -33,11 +39,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: release
-        uses: pozetroninc/github-action-get-latest-release@master
+        uses: actions/github-script@v9
         with:
-          owner: k0rdent
-          repo: istio
-          excludes: prerelease, draft
+          # Latest release in this release branch's own line (release/v0.6.0 ships with kcm v1.10.x)
+          script: |
+            const line = { kcm: 'v1.10.', istio: 'v0.6.0' };
+            const repo = 'istio';
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner: 'k0rdent', repo });
+            const latest = releases.find(r => !r.draft && !r.prerelease && r.tag_name.startsWith(line[repo]));
+            if (!latest) { core.setFailed(`no ${line[repo]} release of k0rdent/${repo}`); return; }
+            core.info(`${repo}: ${latest.tag_name}`);
+            core.setOutput('release', latest.tag_name);
     outputs:
       version: ${{ steps.release.outputs.release }}
   
