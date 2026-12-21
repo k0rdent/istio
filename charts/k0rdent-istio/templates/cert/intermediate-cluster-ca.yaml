@@ -20,7 +20,6 @@ spec:
   commonName: {{ $clusterID }} CA
   duration: {{ printf "%dh" $intermediateDuration }}
   renewBefore: {{ printf "%dh" $intermediateRenewBefore }}
-  renewBeforePercentage: null
   subject:
     organizations:
       - Istio

@@ -31,7 +31,6 @@ spec:
   commonName: Root CA
   duration: {{ printf "%dh" $rootDuration }}
   renewBefore: {{ printf "%dh" $rootRenewBefore }}
-  renewBeforePercentage: null
   subject:
     organizations:
       - Istio
