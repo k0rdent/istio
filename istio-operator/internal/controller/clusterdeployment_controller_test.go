@@ -2,6 +2,8 @@ package controller
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"time"
 
@@ -29,8 +31,8 @@ var _ = Describe("ClusterDeployment Controller", func() {
 	Context("When reconciling a resource", func() {
 		ctx := context.Background()
 
-		istio.IstioSystemNamespace = "istio-system"
-		istio.IstioReleaseName = "test-istio"
+		istio.IstioSystemNamespace = testIstioSystemNamespace
+		istio.IstioReleaseName = testIstioReleaseName
 
 		remoteSecretNamespacedName := types.NamespacedName{
 			Name:      remotesecret.GetRemoteSecretName(clusterDeploymentName, DefaultNamespace),
@@ -145,6 +147,45 @@ var _ = Describe("ClusterDeployment Controller", func() {
 			}, certNamespace)
 			if err != nil && errors.IsNotFound(err) {
 				Expect(k8sClient.Create(ctx, certNamespace)).To(Succeed())
+			}
+
+			_, rootCertificatePEM, rootKey := testCA(
+				GinkgoT(),
+				time.Now().Add(-time.Hour),
+				time.Now().Add(365*24*time.Hour),
+				nil,
+				nil,
+			)
+			rootPrivateKeyDER, err := x509.MarshalPKCS8PrivateKey(rootKey)
+			Expect(err).NotTo(HaveOccurred())
+			rootPrivateKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: rootPrivateKeyDER})
+			for _, secret := range []*corev1.Secret{
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: istio.IstioReleaseName + "-root", Namespace: istio.IstioSystemNamespace},
+					Data: map[string][]byte{
+						corev1.TLSCertKey:       rootCertificatePEM,
+						corev1.TLSPrivateKeyKey: rootPrivateKeyPEM,
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{Name: multicluster.RootBundleSecretName, Namespace: istio.IstioSystemNamespace},
+					Data:       map[string][]byte{"root-cert.pem": []byte("test root certificate")},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      cert.GetCASecretName(clusterDeploymentName, DefaultNamespace),
+						Namespace: istio.IstioSystemNamespace,
+					},
+					Data: map[string][]byte{corev1.TLSCertKey: []byte("test intermediate certificate")},
+				},
+			} {
+				existingSecret := &corev1.Secret{}
+				err := k8sClient.Get(ctx, types.NamespacedName{Name: secret.Name, Namespace: secret.Namespace}, existingSecret)
+				if errors.IsNotFound(err) {
+					Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+				} else {
+					Expect(err).NotTo(HaveOccurred())
+				}
 			}
 
 			By("creating ClusterDeployment")

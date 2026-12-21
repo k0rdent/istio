@@ -58,6 +58,49 @@ func GetKubeconfigFromClusterDeployment(ctx context.Context, client client.Clien
 	return GetKubeconfigFromSecretInNamespace(ctx, client, kubeconfigSecretName, cd.Namespace)
 }
 
+// GetClusterKubeconfig resolves the kubeconfig for a ClusterDeployment, accounting for
+// regional KCM clusters where the kubeconfig Secret lives in the regional cluster.
+func GetClusterKubeconfig(ctx context.Context, mgmtClient client.Client, cd *kcmv1beta1.ClusterDeployment) ([]byte, error) {
+	secretClient := mgmtClient
+	if CreatedInKCMRegion(cd) {
+		regionClusterName, err := GetKcmRegionClusterNameRelatedToClusterDeployment(ctx, mgmtClient, cd)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get cluster region: %w", err)
+		}
+		regionKubeconfig, err := GetKubeconfigByRegionName(ctx, mgmtClient, regionClusterName)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get kubeconfig by region name: %w", err)
+		}
+		if regionKubeconfig == nil {
+			return nil, fmt.Errorf("no kubeconfig found for region cluster name: %s", regionClusterName)
+		}
+		regionClient, err := NewKubeClientFromKubeconfig(regionKubeconfig)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create kube client from region kubeconfig: %w", err)
+		}
+		secretClient = regionClient.Client
+	}
+
+	kubeconfigSecretName, err := GetKubeconfigSecretName(ctx, mgmtClient, cd)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get kubeconfig secret name: %w", err)
+	}
+	kubeconfig, err := GetKubeconfigFromSecretInNamespace(ctx, secretClient, kubeconfigSecretName, cd.Namespace)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get kubeconfig from secret: %w", err)
+	}
+	return kubeconfig, nil
+}
+
+// NewClusterClient builds a KubeClient targeting the member cluster represented by cd.
+func NewClusterClient(ctx context.Context, mgmtClient client.Client, cd *kcmv1beta1.ClusterDeployment) (*KubeClient, error) {
+	kubeconfig, err := GetClusterKubeconfig(ctx, mgmtClient, cd)
+	if err != nil {
+		return nil, err
+	}
+	return NewKubeClientFromKubeconfig(kubeconfig)
+}
+
 func GetKubeconfigFromSecret(ctx context.Context, client client.Client, secretName string) ([]byte, error) {
 	return GetKubeconfigFromSecretInNamespace(ctx, client, secretName, DefaultKCMSystemNamespace)
 }

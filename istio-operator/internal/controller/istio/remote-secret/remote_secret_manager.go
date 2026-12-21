@@ -90,41 +90,9 @@ func (rs *RemoteSecretManager) TryCreate(ctx context.Context, clusterDeployment 
 		}
 	}
 
-	createdInKCMRegion := k8s.CreatedInKCMRegion(clusterDeployment)
-
-	regionKubeClient := rs.client
-
-	if createdInKCMRegion {
-		regionClusterName, err := k8s.GetKcmRegionClusterNameRelatedToClusterDeployment(ctx, rs.client, clusterDeployment)
-		if err != nil {
-			return fmt.Errorf("failed to get cluster region: %w", err)
-		}
-
-		regionKubeconfig, err := k8s.GetKubeconfigByRegionName(ctx, rs.client, regionClusterName)
-		if err != nil {
-			return fmt.Errorf("failed to get kubeconfig by region name: %w", err)
-		}
-
-		if regionKubeconfig == nil {
-			return fmt.Errorf("no kubeconfig found for region cluster name: %s", regionClusterName)
-		}
-
-		regionClient, err := k8s.NewKubeClientFromKubeconfig(regionKubeconfig)
-		if err != nil {
-			return fmt.Errorf("failed to create kube client from region kubeconfig: %w", err)
-		}
-
-		regionKubeClient = regionClient.Client
-	}
-
-	kubeconfigSecretName, err := k8s.GetKubeconfigSecretName(ctx, rs.client, clusterDeployment)
+	kubeconfig, err := k8s.GetClusterKubeconfig(ctx, rs.client, clusterDeployment)
 	if err != nil {
-		return fmt.Errorf("failed to get kubeconfig secret name: %w", err)
-	}
-
-	kubeconfig, err := k8s.GetKubeconfigFromSecretInNamespace(ctx, regionKubeClient, kubeconfigSecretName, clusterDeployment.Namespace)
-	if err != nil {
-		return fmt.Errorf("failed to get kubeconfig from secret: %w", err)
+		return fmt.Errorf("failed to resolve cluster kubeconfig: %w", err)
 	}
 
 	remoteSecret, err := rs.creator.GetRemoteSecret(ctx, kubeconfig, clusterDeployment, opt)

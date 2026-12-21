@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
 	"time"
 
 	"slices"
@@ -44,6 +45,10 @@ import (
 const MinRetryDelay = 1 * time.Second
 const MaxRetryDelay = 15 * time.Second
 
+// rootActivationRequeueDelay is how often certificate reconciliation is retried
+// while a staged root CA is waiting to be activated by the CA rotation manager.
+const rootActivationRequeueDelay = 15 * time.Second
+
 // ClusterDeploymentReconciler reconciles a ClusterDeployment object
 type ClusterDeploymentReconciler struct {
 	client.Client
@@ -51,6 +56,8 @@ type ClusterDeploymentReconciler struct {
 	RemoteSecretManager            *remotesecret.RemoteSecretManager
 	IstioCertManager               *cert.CertManager
 	RemoteSecretPropagationManager *multicluster.RemoteSecretPropagationManager
+	// CARotationManager processes durable trust rollover and manual rotation triggers.
+	CARotationManager *CARotationManager
 }
 
 // +kubebuilder:rbac:groups=k0rdent.mirantis.com,resources=clusterdeployments,verbs=get;list;watch;create;update;patch;delete
@@ -157,6 +164,14 @@ func (r *ClusterDeploymentReconciler) tryCreateResources(ctx context.Context, re
 	}
 
 	if err := r.IstioCertManager.TryCreate(ctx, clusterDeployment); err != nil {
+		if stderrors.Is(err, cert.ErrWaitingForRootActivation) {
+			log.FromContext(ctx).Info("Waiting for root activation before reconciling Istio CA certificate",
+				"certName", cert.GetCertName(req.Name, req.Namespace),
+				"reason", err.Error(),
+				"requeueAfter", rootActivationRequeueDelay,
+			)
+			return ctrl.Result{RequeueAfter: rootActivationRequeueDelay}, nil
+		}
 		utils.LogEvent(
 			ctx,
 			"IstioCertCreationFailed",
@@ -179,6 +194,8 @@ func (r *ClusterDeploymentReconciler) tryCreateResources(ctx context.Context, re
 		)
 		return ctrl.Result{}, err
 	}
+
+	r.CARotationManager.Trigger()
 
 	return ctrl.Result{}, nil
 }

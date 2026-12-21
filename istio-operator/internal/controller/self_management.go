@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	stderrors "errors"
 	"time"
 
 	kcmv1beta1 "github.com/K0rdent/kcm/api/v1beta1"
@@ -25,6 +26,7 @@ import (
 	"github.com/k0rdent/istio/istio-operator/internal/controller/istio/multicluster"
 	remotesecret "github.com/k0rdent/istio/istio-operator/internal/controller/istio/remote-secret"
 	"github.com/k0rdent/istio/istio-operator/internal/k8s"
+	"github.com/k0rdent/istio/istio-operator/internal/labels"
 	secretrotation "github.com/k0rdent/istio/istio-operator/internal/secret-rotation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -43,6 +45,8 @@ type SelfManagementReconciler struct {
 	ManagementClusterName          string
 	ManagementClusterNamespace     string
 	ManagementClusterAPIServer     string
+	// ManagementClusterMesh is the value of the istio-mesh label for the management cluster.
+	ManagementClusterMesh string
 }
 
 // Start creates all management cluster resources on startup (retrying until successful),
@@ -57,7 +61,7 @@ func (r *SelfManagementReconciler) Start(ctx context.Context) error {
 	// Initial reconciliation with retry until success.
 	for {
 		if err := r.reconcile(ctx); err != nil {
-			log.Error(err, "Self-management reconciliation failed, retrying",
+			logReconcileFailure(ctx, err, "Self-management reconciliation failed, retrying",
 				"retryDelay", selfManagementRetryDelay,
 			)
 			select {
@@ -82,7 +86,7 @@ func (r *SelfManagementReconciler) Start(ctx context.Context) error {
 		select {
 		case <-ticker.C:
 			if err := r.reconcile(ctx); err != nil {
-				log.Error(err, "Self-management periodic refresh failed")
+				logReconcileFailure(ctx, err, "Self-management periodic refresh failed")
 			}
 		case <-ctx.Done():
 			return nil
@@ -96,6 +100,11 @@ func (r *SelfManagementReconciler) reconcile(ctx context.Context) error {
 			Name:      r.ManagementClusterName,
 			Namespace: r.ManagementClusterNamespace,
 		},
+	}
+	if r.ManagementClusterMesh != "" {
+		cd.Labels = map[string]string{
+			labels.IstioMeshLabel: r.ManagementClusterMesh,
+		}
 	}
 
 	if err := r.RemoteSecretManager.TryCreateForLocalCluster(
@@ -121,4 +130,16 @@ func (r *SelfManagementReconciler) reconcile(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// logReconcileFailure logs a transient wait for staged root activation at info
+// level and reports any other failure as an error.
+func logReconcileFailure(ctx context.Context, err error, msg string, keysAndValues ...any) {
+	logger := log.FromContext(ctx)
+	if stderrors.Is(err, cert.ErrWaitingForRootActivation) {
+		logger.Info("Waiting for root activation before reconciling management Istio CA certificate",
+			append([]any{"reason", err.Error()}, keysAndValues...)...)
+		return
+	}
+	logger.Error(err, msg, keysAndValues...)
 }
