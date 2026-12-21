@@ -22,9 +22,9 @@ jobs:
       - id: release
         uses: actions/github-script@v9
         with:
-          # Latest release in this release branch's own line (release/v0.6.0 ships with kcm v1.10.x)
+          # Latest release in this release branch's own line (the v0.6.x line ships with kcm v1.10.x)
           script: |
-            const line = { kcm: 'v1.10.', istio: 'v0.6.0' };
+            const line = { kcm: 'v1.10.', istio: 'v0.6.' };
             const repo = 'kcm';
             const releases = await github.paginate(github.rest.repos.listReleases, { owner: 'k0rdent', repo });
             const latest = releases.find(r => !r.draft && !r.prerelease && r.tag_name.startsWith(line[repo]));
@@ -41,9 +41,9 @@ jobs:
       - id: release
         uses: actions/github-script@v9
         with:
-          # Latest release in this release branch's own line (release/v0.6.0 ships with kcm v1.10.x)
+          # Latest release in this release branch's own line (the v0.6.x line ships with kcm v1.10.x)
           script: |
-            const line = { kcm: 'v1.10.', istio: 'v0.6.0' };
+            const line = { kcm: 'v1.10.', istio: 'v0.6.' };
             const repo = 'istio';
             const releases = await github.paginate(github.rest.repos.listReleases, { owner: 'k0rdent', repo });
             const latest = releases.find(r => !r.draft && !r.prerelease && r.tag_name.startsWith(line[repo]));
