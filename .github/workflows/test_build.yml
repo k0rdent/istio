@@ -108,10 +108,20 @@ jobs:
 
       - name: Get Istio build version
         id: istio_version
+        env:
+          CHART_VERSION: ${{ needs.build_charts.outputs.version }}
+          IMAGE_VERSION: ${{ needs.build_images.outputs.version }}
         run: |
-          ISTIO_VERSION=$(git describe --tags --always)
-          echo "Istio version: $ISTIO_VERSION"
-          echo "version=$ISTIO_VERSION" >> $GITHUB_OUTPUT
+          # Use the versions the build jobs pushed. Recomputing them here with `git describe` fails
+          # when a release tag lands on this commit while the workflow runs (every release merge):
+          # the build pushes v0.6.2-1-g<sha>, the tag appears, and describe then says v0.6.3.
+          # A skipped build job (workflow_dispatch) has no output, so fall back to describe.
+          DESCRIBED=$(git describe --tags --always)
+          CHART_VERSION=${CHART_VERSION:-$DESCRIBED}
+          IMAGE_VERSION=${IMAGE_VERSION:-$DESCRIBED}
+          echo "Istio chart version: $CHART_VERSION, operator image tag: $IMAGE_VERSION"
+          echo "version=$CHART_VERSION" >> $GITHUB_OUTPUT
+          echo "image_version=$IMAGE_VERSION" >> $GITHUB_OUTPUT
 
       - name: Prepare values.yaml
         run: |
@@ -120,7 +130,7 @@ jobs:
           operator:
             image:
               registry: ghcr.io/k0rdent
-              tag: ${{ steps.istio_version.outputs.version }}
+              tag: ${{ steps.istio_version.outputs.image_version }}
           k0rdent-istio:
             repo:
               spec:

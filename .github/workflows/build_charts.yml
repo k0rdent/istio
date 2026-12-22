@@ -2,10 +2,16 @@ name: "Build and push helm charts"
 
 on:
   workflow_call:
+    outputs:
+      version:
+        description: "The version the charts were pushed with"
+        value: ${{ jobs.build.outputs.version }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.build.outputs.version }}
 
     permissions:
       contents: read
@@ -24,15 +30,20 @@ jobs:
         run: bash scripts/chart_smoke_tests.sh
 
       - name: Build charts
+        id: build
         run: |
           mkdir build
+          # Computed once and passed on to the integration test: a release tag can land on this
+          # commit while the workflow runs, and a later `git describe` would then name a version
+          # that was never pushed.
+          version=$(git describe --tags --always)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           for dir in charts/*
           do
             yq '.dependencies | filter(.repository | test("^https?://"))
               | map("helm repo add " + .name + " " + .repository)[]' "$dir/Chart.yaml" | sh
             helm dependency update "$dir"
 
-            version=$(git describe --tags --always)
             helm package "$dir" --version "$version" --app-version "$version"
             chart_name=$(yq .name "$dir/Chart.yaml")
             mv "$chart_name-$version.tgz" build/
