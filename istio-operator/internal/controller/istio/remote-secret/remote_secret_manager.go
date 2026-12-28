@@ -19,6 +19,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
+const clusterDeploymentUIDAnnotationKey = "k0rdent.mirantis.com/cluster-deployment-uid"
+
 type CreateOptions struct {
 	// AllowOverwrite enforces creation of a new remote secret and service account
 	// token secret even if they already exists.
@@ -79,12 +81,12 @@ func (rs *RemoteSecretManager) TryCreate(ctx context.Context, clusterDeployment 
 	}
 
 	if !opt.AllowOverwrite {
-		exists, err := rs.remoteSecretExists(ctx, clusterDeployment)
+		upToDate, err := rs.remoteSecretMatchesClusterDeployment(ctx, clusterDeployment)
 		if err != nil {
 			return fmt.Errorf("failed to check remote secret: %w", err)
 		}
 
-		if exists {
+		if upToDate {
 			log.Info("Remote secret already exists")
 			return nil
 		}
@@ -100,6 +102,13 @@ func (rs *RemoteSecretManager) TryCreate(ctx context.Context, clusterDeployment 
 		return fmt.Errorf("failed to get remote secret: %w", err)
 	}
 
+	if clusterDeployment.UID != "" {
+		if remoteSecret.Annotations == nil {
+			remoteSecret.Annotations = map[string]string{}
+		}
+		remoteSecret.Annotations[clusterDeploymentUIDAnnotationKey] = string(clusterDeployment.UID)
+	}
+
 	if err := rs.createSecretResource(ctx, remoteSecret); err != nil {
 		log.Error(err, "failed to create remote secret")
 		return fmt.Errorf("failed to create remote secret: %w", err)
@@ -110,10 +119,19 @@ func (rs *RemoteSecretManager) TryCreate(ctx context.Context, clusterDeployment 
 	return nil
 }
 
-func (rs *RemoteSecretManager) remoteSecretExists(ctx context.Context, cd *kcmv1beta1.ClusterDeployment) (bool, error) {
+func (rs *RemoteSecretManager) remoteSecretMatchesClusterDeployment(ctx context.Context, cd *kcmv1beta1.ClusterDeployment) (bool, error) {
 	secret := &corev1.Secret{}
 	secretName := GetRemoteSecretName(cd.Name, cd.Namespace)
-	return utils.IsResourceExists(ctx, rs.client, secret, secretName, istio.IstioSystemNamespace)
+	exists, err := utils.IsResourceExists(ctx, rs.client, secret, secretName, istio.IstioSystemNamespace)
+	if err != nil || !exists {
+		return false, err
+	}
+
+	if secret.Annotations[clusterDeploymentUIDAnnotationKey] != string(cd.UID) {
+		return false, nil
+	}
+
+	return true, nil
 }
 
 // createSecretResource deletes any existing secret and recreates it.
