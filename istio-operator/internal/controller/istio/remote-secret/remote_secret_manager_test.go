@@ -20,9 +20,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+const testIstioSystemNamespace = "istio-system"
+
 func TestTryCreateUsesClusterDeploymentNamespaceSecret(t *testing.T) {
 	record.DefaultRecorder = events.NewFakeRecorder(16)
-	istio.IstioSystemNamespace = "istio-system"
+	istio.IstioSystemNamespace = testIstioSystemNamespace
 
 	cd := readyClusterDeployment("tenant-a", "member-a", "member-a")
 	credential := &kcmv1beta1.Credential{
@@ -60,7 +62,7 @@ func TestTryCreateUsesClusterDeploymentNamespaceSecret(t *testing.T) {
 
 func TestTryCreateFailsWhenSecretMissingInClusterDeploymentNamespace(t *testing.T) {
 	record.DefaultRecorder = events.NewFakeRecorder(16)
-	istio.IstioSystemNamespace = "istio-system"
+	istio.IstioSystemNamespace = testIstioSystemNamespace
 
 	cd := readyClusterDeployment("tenant-b", "member-b", "member-b")
 	credential := &kcmv1beta1.Credential{
@@ -88,7 +90,7 @@ func TestTryCreateFailsWhenSecretMissingInClusterDeploymentNamespace(t *testing.
 
 func TestTryCreateReplacesStaleRemoteSecretOnUIDMismatch(t *testing.T) {
 	record.DefaultRecorder = events.NewFakeRecorder(16)
-	istio.IstioSystemNamespace = "istio-system"
+	istio.IstioSystemNamespace = testIstioSystemNamespace
 
 	cd := readyClusterDeployment("tenant-a", "member-a", "member-a")
 	cd.UID = types.UID("new-uid")
@@ -136,7 +138,7 @@ func TestTryCreateReplacesStaleRemoteSecretOnUIDMismatch(t *testing.T) {
 
 func TestTryCreateReplacesLegacyRemoteSecretWithoutUIDAnnotation(t *testing.T) {
 	record.DefaultRecorder = events.NewFakeRecorder(16)
-	istio.IstioSystemNamespace = "istio-system"
+	istio.IstioSystemNamespace = testIstioSystemNamespace
 
 	cd := readyClusterDeployment("tenant-a", "member-a", "member-a")
 	cd.UID = types.UID("new-uid")
@@ -181,7 +183,7 @@ func TestTryCreateReplacesLegacyRemoteSecretWithoutUIDAnnotation(t *testing.T) {
 
 func TestTryCreateSkipsWhenRemoteSecretMatchesUID(t *testing.T) {
 	record.DefaultRecorder = events.NewFakeRecorder(16)
-	istio.IstioSystemNamespace = "istio-system"
+	istio.IstioSystemNamespace = testIstioSystemNamespace
 
 	cd := readyClusterDeployment("tenant-a", "member-a", "member-a")
 	cd.UID = types.UID("same-uid")
@@ -219,7 +221,7 @@ func TestTryCreateSkipsWhenRemoteSecretMatchesUID(t *testing.T) {
 
 func TestTryCreateSkipsExistingSecretWhenClusterDeploymentHasNoUID(t *testing.T) {
 	record.DefaultRecorder = events.NewFakeRecorder(16)
-	istio.IstioSystemNamespace = "istio-system"
+	istio.IstioSystemNamespace = testIstioSystemNamespace
 
 	cd := readyClusterDeployment("tenant-a", "member-a", "member-a")
 
