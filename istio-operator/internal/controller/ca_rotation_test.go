@@ -177,6 +177,310 @@ func TestBootstrapStillRejectsUnknownSignerWithRecoveryEnabled(t *testing.T) {
 	}
 }
 
+func TestExistingBundleReportsDegradedHierarchyWhenRootExpired(t *testing.T) {
+	setupCARotationTestGlobals()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	expiredRoot, expiredRootPEM, expiredRootKey := testCA(t, now.Add(-48*time.Hour), now.Add(-time.Hour), nil, nil)
+	_, intermediatePEM, _ := testCA(t, now.Add(-24*time.Hour), now.Add(24*time.Hour), expiredRoot, expiredRootKey)
+	newRoot, _, _ := testCA(t, now.Add(-time.Hour), now.Add(365*24*time.Hour), nil, nil)
+
+	bundleSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      istio.RootBundleSecretName,
+			Namespace: istio.IstioSystemNamespace,
+			Labels:    map[string]string{labels.ManagedByLabel: labels.ManagedByIstioOperator},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			istio.RootCertPEMKey: expiredRootPEM,
+			istio.CACertKey:      expiredRootPEM,
+		},
+	}
+	intermediateSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "istio-ca-secret-management", Namespace: istio.IstioSystemNamespace},
+		Data: map[string][]byte{
+			corev1.TLSCertKey: intermediatePEM,
+			istio.CACertKey:   expiredRootPEM,
+		},
+	}
+	k8sClient := newCARotationTestClient(t, bundleSecret, intermediateSecret)
+	manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false).
+		WithExpiredChainRecovery(false)
+
+	_, err := manager.ensureTrustBundle(t.Context(), newRoot, expiredRoot, newRoot, now)
+	if err == nil || !strings.Contains(err.Error(), "degraded CA hierarchy") {
+		t.Fatalf("expected degraded CA hierarchy error for expired root with existing bundle, got %v", err)
+	}
+
+	gotBundle := getBundleSecret(t, k8sClient)
+	if !bytes.Equal(gotBundle.Data[istio.RootCertPEMKey], expiredRootPEM) {
+		t.Fatal("existing bundle was modified despite recoverExpiredChain=false")
+	}
+}
+
+func TestExistingBundleRecoversExpiredChainAndPreservesPendingToken(t *testing.T) {
+	setupCARotationTestGlobals()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	expiredRoot, expiredRootPEM, _ := testCA(t, now.Add(-48*time.Hour), now.Add(-time.Hour), nil, nil)
+	newRoot, _, _ := testCA(t, now.Add(-time.Hour), now.Add(365*24*time.Hour), nil, nil)
+
+	bundleSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      istio.RootBundleSecretName,
+			Namespace: istio.IstioSystemNamespace,
+			Labels:    map[string]string{labels.ManagedByLabel: labels.ManagedByIstioOperator},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			istio.RootCertPEMKey: expiredRootPEM,
+			istio.CACertKey:      expiredRootPEM,
+		},
+	}
+	k8sClient := newCARotationTestClient(t, bundleSecret)
+	manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false)
+
+	bundle1, err := manager.ensureTrustBundle(t.Context(), newRoot, expiredRoot, newRoot, now)
+	if err != nil {
+		t.Fatalf("expected automatic expired-chain recovery for existing bundle, got %v", err)
+	}
+	if !cert.SameRootSet(bundle1.roots, []*x509.Certificate{newRoot}) {
+		t.Fatal("recovery bundle must contain only the valid replacement root")
+	}
+	token := pendingTrigger(bundle1.secret.Annotations, CAExpiredChainRecoveryAnnotation, CAExpiredChainRecoveryHandledAnnotation)
+	if token == "" {
+		t.Fatal("existing bundle was not marked for expired-chain recovery")
+	}
+
+	// A subsequent reconcile before activateStagedRoot replaces activeRoot must preserve the pending token.
+	bundle2, err := manager.ensureTrustBundle(t.Context(), newRoot, expiredRoot, newRoot, now.Add(20*time.Second))
+	if err != nil {
+		t.Fatalf("second pass failed before root activation: %v", err)
+	}
+	if got := pendingTrigger(bundle2.secret.Annotations, CAExpiredChainRecoveryAnnotation, CAExpiredChainRecoveryHandledAnnotation); got != token {
+		t.Fatalf("pending recovery token changed across reconciles: got %q, want %q", got, token)
+	}
+}
+
+func TestExistingOverlapBundleExpiredRootHandling(t *testing.T) {
+	setupCARotationTestGlobals()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	expiredRoot, expiredRootPEM, expiredRootKey := testCA(t, now.Add(-48*time.Hour), now.Add(-time.Hour), nil, nil)
+	newRoot, newRootPEM, newRootKey := testCA(t, now.Add(-24*time.Hour), now.Add(365*24*time.Hour), nil, nil)
+	overlapPEM := append(append([]byte(nil), expiredRootPEM...), newRootPEM...)
+	_, expiredIntPEM, _ := testCA(t, now.Add(-24*time.Hour), now.Add(24*time.Hour), expiredRoot, expiredRootKey)
+	_, migratedIntPEM, _ := testCA(t, now.Add(-12*time.Hour), now.Add(24*time.Hour), newRoot, newRootKey)
+
+	newBundleSecret := func() *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      istio.RootBundleSecretName,
+				Namespace: istio.IstioSystemNamespace,
+				Labels:    map[string]string{labels.ManagedByLabel: labels.ManagedByIstioOperator},
+			},
+			Type: corev1.SecretTypeOpaque,
+			Data: map[string][]byte{
+				istio.RootCertPEMKey: overlapPEM,
+				istio.CACertKey:      overlapPEM,
+			},
+		}
+	}
+	newIntermediateSecret := func(intPEM, caPEM []byte) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-istio-kcm-system-child-a-ca", Namespace: istio.IstioSystemNamespace},
+			Data: map[string][]byte{
+				corev1.TLSCertKey: intPEM,
+				istio.CACertKey:   caPEM,
+			},
+		}
+	}
+
+	t.Run("dependent intermediate with recovery disabled returns degraded error", func(t *testing.T) {
+		k8sClient := newCARotationTestClient(t, newBundleSecret(), newIntermediateSecret(expiredIntPEM, expiredRootPEM))
+		manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false).
+			WithExpiredChainRecovery(false)
+
+		_, err := manager.ensureTrustBundle(t.Context(), newRoot, newRoot, newRoot, now)
+		if err == nil || !strings.Contains(err.Error(), "degraded CA hierarchy") {
+			t.Fatalf("expected degraded CA hierarchy error, got %v", err)
+		}
+	})
+
+	t.Run("dependent intermediate with recovery enabled triggers expired-chain recovery", func(t *testing.T) {
+		k8sClient := newCARotationTestClient(t, newBundleSecret(), newIntermediateSecret(expiredIntPEM, expiredRootPEM))
+		manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false)
+
+		bundle, err := manager.ensureTrustBundle(t.Context(), newRoot, newRoot, newRoot, now)
+		if err != nil {
+			t.Fatalf("expected automatic expired-chain recovery, got %v", err)
+		}
+		if !cert.SameRootSet(bundle.roots, []*x509.Certificate{newRoot}) {
+			t.Fatal("expected only valid root in bundle")
+		}
+		if pendingTrigger(bundle.secret.Annotations, CAExpiredChainRecoveryAnnotation, CAExpiredChainRecoveryHandledAnnotation) == "" {
+			t.Fatal("expected expired-chain recovery annotation to be set")
+		}
+	})
+
+	t.Run("migrated intermediates drop expired overlap root without recovery", func(t *testing.T) {
+		for _, recoverEnabled := range []bool{false, true} {
+			k8sClient := newCARotationTestClient(t, newBundleSecret(), newIntermediateSecret(migratedIntPEM, newRootPEM))
+			manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false).
+				WithExpiredChainRecovery(recoverEnabled)
+
+			bundle, err := manager.ensureTrustBundle(t.Context(), newRoot, newRoot, newRoot, now)
+			if err != nil {
+				t.Fatalf("recoverEnabled=%v: unexpected error: %v", recoverEnabled, err)
+			}
+			if !cert.SameRootSet(bundle.roots, []*x509.Certificate{newRoot}) {
+				t.Fatalf("recoverEnabled=%v: expected only valid root in bundle", recoverEnabled)
+			}
+			if got := bundle.secret.Annotations[CAExpiredChainRecoveryAnnotation]; got != "" {
+				t.Fatalf("recoverEnabled=%v: unexpected recovery annotation %q when all intermediates already migrated", recoverEnabled, got)
+			}
+		}
+	})
+}
+
+func TestReconcileRecoversExpiredActiveRootWithExistingBundle(t *testing.T) {
+	setupCARotationTestGlobals()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	expiredRoot, expiredRootPEM, expiredRootKey := testCA(t, now.Add(-48*time.Hour), now.Add(-time.Hour), nil, nil)
+	expiredInt, expiredIntPEM, expiredIntKey := testCA(t, now.Add(-24*time.Hour), now.Add(24*time.Hour), expiredRoot, expiredRootKey)
+	expiredLeafPEM := testLeafPEM(t, now.Add(-10*time.Minute), now.Add(50*time.Minute), expiredInt, expiredIntKey)
+	newRoot, newRootPEM, newRootKey := testCA(t, now.Add(-time.Minute), now.Add(365*24*time.Hour), nil, nil)
+
+	activeRootSecret := buildRootSecret(t, istio.RootCASecretName(), expiredRootPEM, expiredRootKey)
+	stagedRootSecret := buildRootSecret(t, istio.StagedRootCASecretName(), newRootPEM, newRootKey)
+	bundleSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      istio.RootBundleSecretName,
+			Namespace: istio.IstioSystemNamespace,
+			Labels:    map[string]string{labels.ManagedByLabel: labels.ManagedByIstioOperator},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{
+			istio.RootCertPEMKey: expiredRootPEM,
+			istio.CACertKey:      expiredRootPEM,
+		},
+	}
+	csrDeploy, istiodDeploy := testControlPlaneDeployments()
+	rootCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: istio.RootCertConfigMapName, Namespace: istio.IstioSystemNamespace},
+		Data:       map[string]string{istio.RootCertPEMKey: string(expiredRootPEM)},
+	}
+	mwh, vwh := testIstioWebhooks(expiredRootPEM)
+
+	mgmtCert := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "istio-ca-certificate-management",
+			Namespace: istio.IstioSystemNamespace,
+			Annotations: map[string]string{
+				istio.HelmReleaseNameAnnotation:      istio.IstioReleaseName,
+				istio.HelmReleaseNamespaceAnnotation: istio.IstioSystemNamespace,
+			},
+		},
+		Spec: cmv1.CertificateSpec{
+			IsCA:       true,
+			SecretName: "istio-ca-secret-management",
+			IssuerRef:  cmmetav1.ObjectReference{Name: istio.RootCAIssuerName()},
+		},
+	}
+	mgmtSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: mgmtCert.Spec.SecretName, Namespace: istio.IstioSystemNamespace},
+		Data:       map[string][]byte{corev1.TLSCertKey: expiredIntPEM, istio.CACertKey: expiredRootPEM},
+	}
+	istiodCert := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      istio.IstiodCertificateName,
+			Namespace: istio.IstioSystemNamespace,
+			Annotations: map[string]string{
+				istio.HelmReleaseNameAnnotation:      istio.IstioReleaseName,
+				istio.HelmReleaseNamespaceAnnotation: istio.IstioSystemNamespace,
+			},
+		},
+		Spec: cmv1.CertificateSpec{
+			SecretName: "istiod-tls",
+			Duration:   &metav1.Duration{Duration: time.Hour},
+			IssuerRef:  cmmetav1.ObjectReference{Name: "istio-ca-issuer-management"},
+		},
+	}
+	istiodSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "istiod-tls", Namespace: istio.IstioSystemNamespace},
+		Data:       map[string][]byte{corev1.TLSCertKey: append(append([]byte(nil), expiredLeafPEM...), expiredIntPEM...)},
+	}
+
+	controller := true
+	workload := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "app", Namespace: "default"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name:      "app-0",
+		Namespace: "default",
+		Labels:    map[string]string{istioTLSModeLabel: "istio"},
+		OwnerReferences: []metav1.OwnerReference{{
+			APIVersion: "apps/v1", Kind: "StatefulSet", Name: workload.Name, UID: "app", Controller: &controller,
+		}},
+	}}
+
+	k8sClient := newCARotationTestClient(
+		t,
+		activeRootSecret, stagedRootSecret, bundleSecret,
+		csrDeploy, istiodDeploy, rootCM, mwh, vwh,
+		mgmtCert, mgmtSecret, istiodCert, istiodSecret,
+		workload, pod,
+	)
+	manager := NewCARotationManager(k8sClient, cert.New(k8sClient), multicluster.New(k8sClient), time.Hour, "management", false)
+	manager.now = func() time.Time { return now }
+
+	// Step 1: Detects expired activeRoot/bundle, replaces bundle with newRoot, and sets recovery annotation.
+	mustReconcile(t, manager)
+	token := pendingTrigger(getBundleSecret(t, k8sClient).Annotations, CAExpiredChainRecoveryAnnotation, CAExpiredChainRecoveryHandledAnnotation)
+	if token == "" {
+		t.Fatal("expected expired-chain recovery annotation to be set on existing bundle")
+	}
+
+	// Step 2: Local control plane picks up newRoot -> activates staged root without changing recovery token.
+	simulateLocalControlPlaneReady(t, k8sClient)
+	mustReconcile(t, manager)
+	simulateLocalControlPlaneReady(t, k8sClient)
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseRootActivation)
+	if got := pendingTrigger(getBundleSecret(t, k8sClient).Annotations, CAExpiredChainRecoveryAnnotation, CAExpiredChainRecoveryHandledAnnotation); got != token {
+		t.Fatalf("recovery token changed across root activation: got %q, want %q", got, token)
+	}
+
+	// Step 3: Intermediate and Istiod leaf reissue under newRoot; recovery restarts Istiod and injected workload.
+	mustReconcile(t, manager)
+	assertRotationPhase(t, k8sClient, PhaseExpiredChainRecovery)
+	assertIssuingCondition(t, k8sClient, mgmtCert.Name, true)
+
+	newMgmtInt, newMgmtIntPEM, newMgmtIntKey := testCA(t, now, now.Add(90*24*time.Hour), newRoot, newRootKey)
+	fulfillCertificateSecret(t, k8sClient, mgmtCert, newMgmtIntPEM, newRootPEM)
+	mustReconcile(t, manager)
+	assertIssuingCondition(t, k8sClient, istiodCert.Name, true)
+
+	newLeafPEM := testLeafPEM(t, now, now.Add(time.Hour), newMgmtInt, newMgmtIntKey)
+	fulfillCertificateSecret(t, k8sClient, istiodCert, append(append([]byte(nil), newLeafPEM...), newMgmtIntPEM...), newRootPEM)
+	simulateLocalControlPlaneReady(t, k8sClient)
+	mustReconcile(t, manager)
+	simulateLocalControlPlaneReady(t, k8sClient)
+	mustReconcile(t, manager)
+
+	gotWorkload := new(appsv1.StatefulSet)
+	if err := k8sClient.Get(t.Context(), client.ObjectKeyFromObject(workload), gotWorkload); err != nil {
+		t.Fatal(err)
+	}
+	if got := gotWorkload.Spec.Template.Annotations[caRecoveryRestartPodAnnotation]; got != token {
+		t.Fatalf("injected workload recovery token = %q, want %q", got, token)
+	}
+	if got := getBundleSecret(t, k8sClient).Annotations[CAExpiredChainRecoveryHandledAnnotation]; got != token {
+		t.Fatalf("recovery handled token = %q, want %q", got, token)
+	}
+	assertRotationPhase(t, k8sClient, PhaseComplete)
+}
+
 func TestRestartInjectedWorkloadsRestartsOwnersOnce(t *testing.T) {
 	setupCARotationTestGlobals()
 	controller := true
