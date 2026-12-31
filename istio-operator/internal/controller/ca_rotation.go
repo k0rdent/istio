@@ -466,13 +466,15 @@ func (m *CARotationManager) ensureTrustBundle(
 		return nil, err
 	}
 
-	var createAnnotations map[string]string
+	var recoveryToken string
 	if recoverExpired {
-		log.FromContext(ctx).Info("existing Istio CA hierarchy is signed by an expired root; starting automatic expired-chain recovery")
-		createAnnotations = map[string]string{CAExpiredChainRecoveryAnnotation: now.UTC().Format(time.RFC3339)}
+		recoveryToken = now.UTC().Format(time.RFC3339)
+		if bundleMissing || pendingTrigger(existingSecret.Annotations, CAExpiredChainRecoveryAnnotation, CAExpiredChainRecoveryHandledAnnotation) == "" {
+			log.FromContext(ctx).Info("existing Istio CA hierarchy is signed by an expired root; starting automatic expired-chain recovery")
+		}
 	}
 
-	persisted, err := m.persistTrustBundle(ctx, key, bundleMissing, existingSecret.Data[istio.RootCertPEMKey], bundlePEM, createAnnotations)
+	persisted, err := m.persistTrustBundle(ctx, key, bundleMissing, existingSecret.Data[istio.RootCertPEMKey], bundlePEM, recoveryToken)
 	if err != nil {
 		return nil, err
 	}
@@ -510,17 +512,100 @@ func (m *CARotationManager) collectTrustedRoots(
 			return nil, false, fmt.Errorf("existing root trust bundle is invalid: %w", err)
 		}
 
+		var expiredRoots []*x509.Certificate
+		hasValidPreviousRoot := false
 		for _, candidate := range previousRoots {
-			addValidRoot(candidate)
+			if cert.IsValidRootAt(candidate, now) {
+				addValidRoot(candidate)
+				hasValidPreviousRoot = true
+			} else if cert.IsSelfSignedCA(candidate) {
+				expiredRoots = append(expiredRoots, candidate)
+			}
 		}
-		return roots, false, nil
+
+		recoverExpired, err := m.checkExistingBundleExpiredRoots(ctx, roots, activeRoot, expiredRoots, hasValidPreviousRoot, now)
+		if err != nil {
+			return nil, false, err
+		}
+		return roots, recoverExpired, nil
 	}
 
 	recoverExpired, err := m.bootstrapExistingRoots(ctx, roots, addValidRoot, now)
 	if err != nil {
 		return nil, false, err
 	}
+	if !recoverExpired && activeRoot != nil && !cert.IsValidRootAt(activeRoot, now) {
+		if m.recoverExpiredChain {
+			recoverExpired = true
+		} else {
+			return nil, false, fmt.Errorf(
+				"degraded CA hierarchy: active root CA expired at %s; follow the documented recovery procedure",
+				activeRoot.NotAfter.UTC().Format(time.RFC3339),
+			)
+		}
+	}
 	return roots, recoverExpired, nil
+}
+
+// checkExistingBundleExpiredRoots detects when an existing trust bundle or active
+// root has expired, or when an intermediate still chains to an expired root from
+// the bundle. When automatic recovery is disabled, it returns a degraded-hierarchy
+// error instead of replacing expired trust silently.
+func (m *CARotationManager) checkExistingBundleExpiredRoots(
+	ctx context.Context,
+	roots map[string]*x509.Certificate,
+	activeRoot *x509.Certificate,
+	expiredRoots []*x509.Certificate,
+	hasValidPreviousRoot bool,
+	now time.Time,
+) (bool, error) {
+	if activeRoot != nil && !cert.IsValidRootAt(activeRoot, now) {
+		if m.recoverExpiredChain {
+			return true, nil
+		}
+		return false, fmt.Errorf(
+			"degraded CA hierarchy: active root CA expired at %s; follow the documented recovery procedure",
+			activeRoot.NotAfter.UTC().Format(time.RFC3339),
+		)
+	}
+
+	if !hasValidPreviousRoot {
+		if m.recoverExpiredChain {
+			return true, nil
+		}
+		if earliest := cert.EarliestExpiry(expiredRoots); !earliest.IsZero() {
+			return false, fmt.Errorf(
+				"degraded CA hierarchy: existing root trust bundle has no valid root CAs (expired at %s); follow the documented recovery procedure",
+				earliest.UTC().Format(time.RFC3339),
+			)
+		}
+		return false, fmt.Errorf("degraded CA hierarchy: existing root trust bundle has no valid root CAs; follow the documented recovery procedure")
+	}
+
+	if len(expiredRoots) == 0 {
+		return false, nil
+	}
+
+	intermediates, err := m.collectExistingIntermediates(ctx, func([]*x509.Certificate) {})
+	if err != nil {
+		return false, err
+	}
+	for _, intermediate := range intermediates {
+		if hasSigningRoot(intermediate, roots) {
+			continue
+		}
+		if expiredSigner := findSigningSliceRoot(intermediate, expiredRoots); expiredSigner != nil {
+			if m.recoverExpiredChain {
+				return true, nil
+			}
+			return false, fmt.Errorf(
+				"degraded CA hierarchy: existing intermediate %q is signed by an expired root CA (expired at %s); follow the documented recovery procedure",
+				intermediate.Subject.CommonName,
+				expiredSigner.NotAfter.UTC().Format(time.RFC3339),
+			)
+		}
+	}
+	return false, nil
 }
 
 // bootstrapExistingRoots recovers still-valid roots from legacy trust resources.
@@ -721,19 +806,23 @@ func (m *CARotationManager) persistTrustBundle(
 	key types.NamespacedName,
 	bundleMissing bool,
 	existingPEM, desiredPEM []byte,
-	createAnnotations map[string]string,
+	recoveryToken string,
 ) (*corev1.Secret, error) {
 	desiredData := map[string][]byte{
 		istio.RootCertPEMKey: desiredPEM,
 		istio.CACertKey:      append([]byte(nil), desiredPEM...),
 	}
 	if bundleMissing {
+		var annotations map[string]string
+		if recoveryToken != "" {
+			annotations = map[string]string{CAExpiredChainRecoveryAnnotation: recoveryToken}
+		}
 		secret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:        key.Name,
 				Namespace:   key.Namespace,
 				Labels:      map[string]string{labels.ManagedByLabel: labels.ManagedByIstioOperator},
-				Annotations: createAnnotations,
+				Annotations: annotations,
 			},
 			Type: corev1.SecretTypeOpaque,
 			Data: desiredData,
@@ -750,9 +839,12 @@ func (m *CARotationManager) persistTrustBundle(
 		return nil, fmt.Errorf("failed to refresh Istio root trust bundle: %w", err)
 	}
 
+	needsRecoveryAnnotation := recoveryToken != "" &&
+		pendingTrigger(current.Annotations, CAExpiredChainRecoveryAnnotation, CAExpiredChainRecoveryHandledAnnotation) == ""
 	bundleChanged := !bytes.Equal(existingPEM, desiredPEM) || !bytes.Equal(current.Data[istio.CACertKey], desiredPEM)
 	metadataChanged := current.Type != corev1.SecretTypeOpaque ||
-		current.Labels[labels.ManagedByLabel] != labels.ManagedByIstioOperator
+		current.Labels[labels.ManagedByLabel] != labels.ManagedByIstioOperator ||
+		needsRecoveryAnnotation
 	if !bundleChanged && !metadataChanged {
 		return current, nil
 	}
@@ -762,6 +854,12 @@ func (m *CARotationManager) persistTrustBundle(
 	current.Type = corev1.SecretTypeOpaque
 	if bundleChanged && current.Annotations != nil {
 		delete(current.Annotations, CARotationRetireAtAnnotation)
+	}
+	if needsRecoveryAnnotation {
+		if current.Annotations == nil {
+			current.Annotations = map[string]string{}
+		}
+		current.Annotations[CAExpiredChainRecoveryAnnotation] = recoveryToken
 	}
 
 	if current.Labels == nil {
