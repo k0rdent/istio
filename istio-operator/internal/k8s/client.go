@@ -55,7 +55,7 @@ func GetKubeconfigFromClusterDeployment(ctx context.Context, client client.Clien
 		return nil, fmt.Errorf("failed to get kubeconfig secret name: %w", err)
 	}
 
-	return GetKubeconfigFromSecretInNamespace(ctx, client, kubeconfigSecretName, cd.Namespace)
+	return GetKubeconfigFromSecretInNamespace(ctx, client, kubeconfigSecretName, cd.Namespace, DefaultKubeconfigSecretKey)
 }
 
 // GetClusterKubeconfig resolves the kubeconfig for a ClusterDeployment, accounting for
@@ -85,7 +85,7 @@ func GetClusterKubeconfig(ctx context.Context, mgmtClient client.Client, cd *kcm
 	if err != nil {
 		return nil, fmt.Errorf("failed to get kubeconfig secret name: %w", err)
 	}
-	kubeconfig, err := GetKubeconfigFromSecretInNamespace(ctx, secretClient, kubeconfigSecretName, cd.Namespace)
+	kubeconfig, err := GetKubeconfigFromSecretInNamespace(ctx, secretClient, kubeconfigSecretName, cd.Namespace, DefaultKubeconfigSecretKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get kubeconfig from secret: %w", err)
 	}
@@ -101,17 +101,17 @@ func NewClusterClient(ctx context.Context, mgmtClient client.Client, cd *kcmv1be
 	return NewKubeClientFromKubeconfig(kubeconfig)
 }
 
-func GetKubeconfigFromSecret(ctx context.Context, client client.Client, secretName string) ([]byte, error) {
-	return GetKubeconfigFromSecretInNamespace(ctx, client, secretName, DefaultKCMSystemNamespace)
+func GetKubeconfigFromSecret(ctx context.Context, client client.Client, secretName, secretKey string) ([]byte, error) {
+	return GetKubeconfigFromSecretInNamespace(ctx, client, secretName, DefaultKCMSystemNamespace, secretKey)
 }
 
-func GetKubeconfigFromSecretInNamespace(ctx context.Context, client client.Client, secretName, namespace string) ([]byte, error) {
+func GetKubeconfigFromSecretInNamespace(ctx context.Context, client client.Client, secretName, namespace, secretKey string) ([]byte, error) {
 	secret, err := GetSecret(ctx, client, secretName, namespace)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get secret: %w", err)
 	}
 
-	kubeconfig := GetSecretValue(secret)
+	kubeconfig := GetSecretValue(secret, secretKey)
 	if kubeconfig == nil {
 		return nil, fmt.Errorf("kubeconfig is empty")
 	}
@@ -125,7 +125,7 @@ func NewKubeClientFromSecret(ctx context.Context, client client.Client, secretNa
 		return nil, fmt.Errorf("failed to get secret: %w", err)
 	}
 
-	kubeconfig := GetSecretValue(secret)
+	kubeconfig := GetSecretValue(secret, DefaultKubeconfigSecretKey)
 	if kubeconfig == nil {
 		return nil, fmt.Errorf("kubeconfig is empty")
 	}
