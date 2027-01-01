@@ -65,7 +65,7 @@ func GetKubeconfigByRegionName(ctx context.Context, client client.Client, region
 	}
 
 	if region.Spec.KubeConfig != nil {
-		return GetKubeconfigFromSecret(ctx, client, region.Spec.KubeConfig.Name)
+		return GetKubeconfigFromSecret(ctx, client, region.Spec.KubeConfig.Name, region.Spec.KubeConfig.Key)
 	}
 
 	return nil, nil

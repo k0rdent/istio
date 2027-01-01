@@ -15,6 +15,10 @@ const (
 	DefaultKCMSystemNamespace = "kcm-system"
 
 	ClusterSecretSuffix = "kubeconfig"
+
+	// DefaultKubeconfigSecretKey is the Secret data key holding the kubeconfig
+	// when no other key is specified.
+	DefaultKubeconfigSecretKey = "value"
 )
 
 func GetSecret(ctx context.Context, k8sClient client.Client, name string, namespace string) (*corev1.Secret, error) {
@@ -23,8 +27,13 @@ func GetSecret(ctx context.Context, k8sClient client.Client, name string, namesp
 	return secret, err
 }
 
-func GetSecretValue(secret *corev1.Secret) []byte {
-	if kubeconfig, ok := secret.Data["value"]; ok {
+// GetSecretValue returns the data stored in the secret under the given key,
+// or under DefaultKubeconfigSecretKey if the key is empty.
+func GetSecretValue(secret *corev1.Secret, key string) []byte {
+	if key == "" {
+		key = DefaultKubeconfigSecretKey
+	}
+	if kubeconfig, ok := secret.Data[key]; ok {
 		return kubeconfig
 	}
 	return nil
