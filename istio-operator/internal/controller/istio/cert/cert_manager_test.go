@@ -1,6 +1,7 @@
 package cert
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -28,8 +29,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8sscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const (
@@ -431,6 +434,151 @@ func TestRenewManagedCertificateLeavesExternalOwnershipUntouched(t *testing.T) {
 		Status: cmmetav1.ConditionTrue,
 	}) {
 		t.Fatal("external Certificate was modified")
+	}
+}
+
+func TestTryDeletePreservesExternalCertificate(t *testing.T) {
+	istio.IstioSystemNamespace = testIstioNamespace
+	istio.IstioReleaseName = testIstioReleaseName
+	oldRecorder := record.DefaultRecorder
+	record.DefaultRecorder = new(events.FakeRecorder)
+	t.Cleanup(func() { record.DefaultRecorder = oldRecorder })
+
+	cases := []struct {
+		name   string
+		labels map[string]string
+	}{
+		{name: "no labels", labels: nil},
+		{name: "managed by another controller", labels: map[string]string{labels.ManagedByLabel: "external-tool"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			certName := GetCertName("cluster-a", "kcm-system")
+			externalCert := &cmv1.Certificate{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      certName,
+					Namespace: testIstioNamespace,
+					Labels:    tc.labels,
+				},
+				Spec: cmv1.CertificateSpec{
+					IsCA:       true,
+					SecretName: GetCASecretName("cluster-a", "kcm-system"),
+					IssuerRef:  cmmetav1.ObjectReference{Name: istio.RootCAIssuerName()},
+				},
+			}
+			k8sClient := newCertManagerTestClient(t, externalCert)
+			manager := New(k8sClient)
+
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "cluster-a", Namespace: "kcm-system"}}
+			if err := manager.TryDelete(t.Context(), req); err != nil {
+				t.Fatalf("TryDelete returned error: %v", err)
+			}
+
+			got := new(cmv1.Certificate)
+			if err := k8sClient.Get(t.Context(), types.NamespacedName{Name: certName, Namespace: testIstioNamespace}, got); err != nil {
+				t.Fatalf("expected externally owned Certificate to be preserved, got err=%v", err)
+			}
+		})
+	}
+}
+
+func TestTryDeleteDeletesOperatorManagedCertificates(t *testing.T) {
+	istio.IstioSystemNamespace = testIstioNamespace
+	istio.IstioReleaseName = testIstioReleaseName
+	oldRecorder := record.DefaultRecorder
+	record.DefaultRecorder = new(events.FakeRecorder)
+	t.Cleanup(func() { record.DefaultRecorder = oldRecorder })
+
+	certName := GetCertName("cluster-a", "kcm-system")
+	legacyName := getDeprecatedCertName("cluster-a", "kcm-system")
+	managedCert := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      certName,
+			Namespace: testIstioNamespace,
+			Labels:    map[string]string{labels.ManagedByLabel: labels.ManagedByIstioOperator},
+		},
+		Spec: cmv1.CertificateSpec{
+			IsCA:       true,
+			SecretName: GetCASecretName("cluster-a", "kcm-system"),
+			IssuerRef:  cmmetav1.ObjectReference{Name: istio.RootCAIssuerName()},
+		},
+	}
+	legacyCert := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      legacyName,
+			Namespace: testIstioNamespace,
+			Labels:    map[string]string{labels.ManagedByLabel: labels.ManagedByIstioOperator},
+		},
+		Spec: cmv1.CertificateSpec{
+			IsCA:       true,
+			SecretName: legacyName,
+			IssuerRef:  cmmetav1.ObjectReference{Name: istio.RootCAIssuerName()},
+		},
+	}
+	k8sClient := newCertManagerTestClient(t, managedCert, legacyCert)
+	manager := New(k8sClient)
+
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "cluster-a", Namespace: "kcm-system"}}
+	if err := manager.TryDelete(t.Context(), req); err != nil {
+		t.Fatalf("TryDelete returned error: %v", err)
+	}
+
+	for _, name := range []string{certName, legacyName} {
+		err := k8sClient.Get(t.Context(), types.NamespacedName{Name: name, Namespace: testIstioNamespace}, new(cmv1.Certificate))
+		if !apierrors.IsNotFound(err) {
+			t.Fatalf("expected operator-managed Certificate %q to be deleted, got err=%v", name, err)
+		}
+	}
+}
+
+func TestTryDeleteReturnsDeprecatedCertificateDeletionError(t *testing.T) {
+	istio.IstioSystemNamespace = testIstioNamespace
+	istio.IstioReleaseName = testIstioReleaseName
+	oldRecorder := record.DefaultRecorder
+	record.DefaultRecorder = new(events.FakeRecorder)
+	t.Cleanup(func() { record.DefaultRecorder = oldRecorder })
+
+	legacyName := getDeprecatedCertName("cluster-a", "kcm-system")
+	legacyCert := &cmv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      legacyName,
+			Namespace: testIstioNamespace,
+			Labels:    map[string]string{labels.ManagedByLabel: labels.ManagedByIstioOperator},
+		},
+		Spec: cmv1.CertificateSpec{
+			IsCA:       true,
+			SecretName: legacyName,
+			IssuerRef:  cmmetav1.ObjectReference{Name: istio.RootCAIssuerName()},
+		},
+	}
+
+	scheme := runtime.NewScheme()
+	if err := k8sscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	injectedErr := stderrors.New("transient apiserver error")
+	k8sClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(legacyCert).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == legacyName {
+					return injectedErr
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	manager := New(k8sClient)
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "cluster-a", Namespace: "kcm-system"}}
+	err := manager.TryDelete(t.Context(), req)
+	if !stderrors.Is(err, injectedErr) {
+		t.Fatalf("expected TryDelete to return deprecated deletion error %v, got %v", injectedErr, err)
 	}
 }
 
