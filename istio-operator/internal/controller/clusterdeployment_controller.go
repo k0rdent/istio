@@ -37,6 +37,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -88,17 +89,29 @@ func (r *ClusterDeploymentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 		return ctrl.Result{}, err
 	}
 
+	if !hasIstioRole(clusterDeployment) {
+		return r.tryDeleteResources(ctx, req)
+	}
+
 	return r.tryCreateResources(ctx, req, clusterDeployment)
+}
+
+// hasIstioRole reports whether the object is labeled as an Istio mesh member.
+func hasIstioRole(obj client.Object) bool {
+	return slices.Contains(istio.IstioRoleLabelExpectedValues, obj.GetLabels()[label.IstioRoleLabel])
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *ClusterDeploymentReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	istioRole := predicate.NewPredicateFuncs(hasIstioRole)
+	// Let the update that removes the role through, so the cluster's resources are cleaned up.
+	istioRole.UpdateFunc = func(e event.UpdateEvent) bool {
+		return hasIstioRole(e.ObjectOld) || hasIstioRole(e.ObjectNew)
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&kcmv1beta1.ClusterDeployment{}).
-		WithEventFilter(predicate.NewPredicateFuncs(func(obj client.Object) bool {
-			labels := obj.GetLabels()
-			return slices.Contains(istio.IstioRoleLabelExpectedValues, labels[label.IstioRoleLabel])
-		})).
+		WithEventFilter(istioRole).
 		WithOptions(controller.Options{
 			RateLimiter: workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](
 				MinRetryDelay,

@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"testing"
 	"time"
 
 	kcmv1beta1 "github.com/K0rdent/kcm/api/v1beta1"
@@ -21,6 +22,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -323,5 +327,116 @@ var _ = Describe("ClusterDeployment Controller", func() {
 			err = k8sClient.Get(ctx, clusterCertificateNamespacedName, cert)
 			Expect(errors.IsNotFound(err)).To(BeTrue())
 		})
+
+		It("should clean up the resources when the istio-role label is removed", func() {
+			By("Running the controller in a manager, so its event filter is applied")
+			mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+				Scheme:  k8sClient.Scheme(),
+				Metrics: metricsserver.Options{BindAddress: "0"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(clusterDeploymentReconciler.SetupWithManager(mgr)).To(Succeed())
+
+			mgrCtx, stopManager := context.WithCancel(ctx)
+			mgrStopped := make(chan error, 1)
+			go func() { mgrStopped <- mgr.Start(mgrCtx) }()
+			defer func() {
+				stopManager()
+				Eventually(mgrStopped, "30s").Should(Receive(Succeed()))
+			}()
+
+			// existing returns the names of the per-cluster resources that are still present.
+			existing := func(g Gomega) []string {
+				names := []string{}
+				for name, get := range map[string]func() error{
+					"remote secret": func() error {
+						return k8sClient.Get(ctx, remoteSecretNamespacedName, &corev1.Secret{})
+					},
+					"certificate": func() error {
+						return k8sClient.Get(ctx, clusterCertificateNamespacedName, &cmv1.Certificate{})
+					},
+					"MultiClusterService": func() error {
+						return k8sClient.Get(ctx, types.NamespacedName{
+							Name: multicluster.MultiClusterServiceName(clusterDeploymentName, DefaultNamespace),
+						}, &kcmv1beta1.MultiClusterService{})
+					},
+				} {
+					err := get()
+					g.Expect(client.IgnoreNotFound(err)).NotTo(HaveOccurred())
+					if err == nil {
+						names = append(names, name)
+					}
+				}
+				return names
+			}
+			Eventually(existing, "15s", "200ms").Should(
+				ConsistOf("remote secret", "certificate", "MultiClusterService"))
+
+			By("Removing the istio-role label")
+			cd := &kcmv1beta1.ClusterDeployment{}
+			Expect(k8sClient.Get(ctx, clusterDeploymentNamespacedName, cd)).To(Succeed())
+			patch := client.MergeFrom(cd.DeepCopy())
+			delete(cd.Labels, labels.IstioRoleLabel)
+			Expect(k8sClient.Patch(ctx, cd, patch)).To(Succeed())
+
+			Eventually(existing, "10s", "200ms").Should(BeEmpty())
+		})
 	})
 })
+
+// A cluster that left the mesh must not keep its resources: its leftover intermediate
+// would block the CA rotation, which only tracks clusters with the istio-role label.
+func TestReconcileCleansUpWhenIstioRoleLabelIsRemoved(t *testing.T) {
+	env := setupManualRotationEnv(t)
+	ctx := t.Context()
+	key := client.ObjectKeyFromObject(env.childA.cd)
+
+	remoteSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name:      remotesecret.GetRemoteSecretName(key.Name, key.Namespace),
+		Namespace: istio.IstioSystemNamespace,
+	}}
+	if err := env.mgmtClient.Create(ctx, remoteSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	cd := &kcmv1beta1.ClusterDeployment{}
+	if err := env.mgmtClient.Get(ctx, key, cd); err != nil {
+		t.Fatal(err)
+	}
+	delete(cd.Labels, labels.IstioRoleLabel)
+	if err := env.mgmtClient.Update(ctx, cd); err != nil {
+		t.Fatal(err)
+	}
+
+	reconciler := &ClusterDeploymentReconciler{
+		Client:                         env.mgmtClient,
+		RemoteSecretManager:            remotesecret.NewFakeManager(env.mgmtClient),
+		IstioCertManager:               cert.New(env.mgmtClient),
+		RemoteSecretPropagationManager: multicluster.New(env.mgmtClient),
+	}
+	if _, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, obj := range []client.Object{
+		remoteSecret,
+		&cmv1.Certificate{ObjectMeta: metav1.ObjectMeta{
+			Name:      cert.GetCertName(key.Name, key.Namespace),
+			Namespace: istio.IstioSystemNamespace,
+		}},
+		&kcmv1beta1.MultiClusterService{ObjectMeta: metav1.ObjectMeta{
+			Name: multicluster.MultiClusterServiceName(key.Name, key.Namespace),
+		}},
+	} {
+		if err := env.mgmtClient.Get(ctx, client.ObjectKeyFromObject(obj), obj); !errors.IsNotFound(err) {
+			t.Errorf("expected %T %s to be deleted, got err=%v", obj, obj.GetName(), err)
+		}
+	}
+
+	rotation := env.newManager()
+	for range 3 {
+		mustReconcile(t, rotation)
+		simulateLocalControlPlaneReady(t, env.mgmtClient)
+	}
+	assertRotationPhase(t, env.mgmtClient, PhaseComplete)
+}

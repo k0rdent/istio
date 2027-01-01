@@ -154,16 +154,31 @@ func (cm *CertManager) TryDelete(ctx context.Context, req ctrl.Request) error {
 	log := log.FromContext(ctx)
 
 	if err := cm.tryDeleteDeprecatedCertificate(ctx, req.Name, req.Namespace); err != nil {
-		log.Error(err, "Failed to delete deprecated Istio certificate")
+		return fmt.Errorf("failed to delete deprecated istio certificate: %w", err)
+	}
+
+	current := new(cmv1.Certificate)
+	if err := cm.k8sClient.Get(ctx, types.NamespacedName{
+		Name:      certName,
+		Namespace: istio.IstioSystemNamespace,
+	}, current); err != nil {
+		if errors.IsNotFound(err) {
+			log.Info("Istio Certificate already deleted", "certificateName", certName)
+			return nil
+		}
+		return fmt.Errorf("failed to get istio certificate: %w", err)
+	}
+
+	if !utils.IsResourceCreatedByOperator(current) {
+		log.Info("Certificate is not managed by the operator; leaving it unchanged",
+			"certificateName", current.Name,
+			"namespace", current.Namespace,
+		)
+		return nil
 	}
 
 	log.Info("Trying to delete istio certificate", "certificateName", certName)
-	if err := cm.k8sClient.Delete(ctx, &cmv1.Certificate{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      certName,
-			Namespace: istio.IstioSystemNamespace,
-		},
-	}); err != nil {
+	if err := cm.k8sClient.Delete(ctx, current); err != nil {
 		if errors.IsNotFound(err) {
 			log.Info("Istio Certificate already deleted", "certificateName", certName)
 			return nil
@@ -503,7 +518,7 @@ func (cm *CertManager) tryDeleteDeprecatedCertificate(ctx context.Context, name,
 		return nil
 	}
 
-	return cm.k8sClient.Delete(ctx, cert)
+	return client.IgnoreNotFound(cm.k8sClient.Delete(ctx, cert))
 }
 
 func (cm *CertManager) sendCreationEvent(cd *kcmv1beta1.ClusterDeployment) {
