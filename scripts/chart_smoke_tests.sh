@@ -172,6 +172,39 @@ awk '/values: \|/{flag=1; next} flag{sub(/^          /, ""); print}' "$mcs_rende
   | helm template child "charts/k0rdent-istio" -n istio-system -f - -s charts/cert-manager-istio-csr/templates/deployment.yaml >"$child_render"
 grep -q -- '"--root-ca-file="' "$child_render"
 
+# With the values documented in docs/example.md, nothing may stay in istio-system when the release
+# is installed in another namespace, on the management cluster or on the members.
+helm template k0rdent-istio "charts/k0rdent-istio" -n custom-istio \
+  --set global.caAddress=cert-manager-istio-csr.custom-istio.svc:443 \
+  --set global.istioNamespace=custom-istio \
+  --set cert-manager-istio-csr.app.istio.namespace=custom-istio \
+  --set cert-manager-istio-csr.app.certmanager.namespace=custom-istio \
+  --set cert-manager-istio-csr.app.controller.leaderElectionNamespace=custom-istio \
+  --set 'cert-manager-istio-csr.app.tls.certificateDNSNames={cert-manager-istio-csr.custom-istio.svc}' >"$main_render"
+grep -q -- '"--istio-namespace=custom-istio"' "$main_render"
+grep -A1 -- "name: network-gateway" "$main_render" | grep -q -- "namespace: custom-istio"
+if grep -n -- "istio-system" "$main_render"; then
+  echo "Expected no istio-system references on the management cluster when installed in custom-istio"
+  exit 1
+fi
+
+helm template smoke "charts/k0rdent-istio" -n custom-istio \
+  -s templates/k0rdent/istio/mcs.yaml >"$mcs_render"
+awk '/values: \|/{flag=1; next} flag{sub(/^          /, ""); print}' "$mcs_render" \
+  | sed 's/{{[^}]*}}/child-a/g' \
+  | helm template child "charts/k0rdent-istio" -n custom-istio -f - >"$child_render"
+grep -q -- '"caAddress": "cert-manager-istio-csr.custom-istio.svc:443"' "$child_render"
+if grep -n -- "istio-system" "$child_render"; then
+  echo "Expected no istio-system references on member clusters when installed in custom-istio"
+  exit 1
+fi
+
+# A namespace set explicitly on the Gateway resource is preserved.
+helm template smoke "charts/k0rdent-istio" -n custom-istio \
+  --set gateway.resource.metadata.namespace=gateway-ns \
+  -s templates/gateway/mcs.yaml >"$mcs_render"
+grep -q -- "^ *namespace: gateway-ns$" "$mcs_render"
+
 rm -f "$ns_render" "$gw_render" "$prop_render" "$main_render" "$mcs_render" "$child_render"
 
 echo "Chart smoke tests passed"

@@ -39,6 +39,8 @@ spec:
           {{- with $customRegistry }}
             hub: {{ . }}/istio
           {{- end }}
+            istioNamespace: {{ .Release.Namespace }}
+            caAddress: cert-manager-istio-csr.{{ .Release.Namespace }}.svc:443
             multiCluster:
               clusterName: {{ `{{ .Cluster.metadata.name }}` }}
             network: {{ `{{ .Cluster.metadata.name }}` }}-network
@@ -65,8 +67,15 @@ spec:
                 {{- else }}
                 rootCAFile: ""
                 {{- end }}
+                certificateDNSNames:
+                  - cert-manager-istio-csr.{{ .Release.Namespace }}.svc
                 certificateDuration: {{ index $.Values "cert-manager-istio-csr" "app" "server" "maxCertificateDuration" | quote }}
+              istio:
+                namespace: {{ .Release.Namespace }}
+              controller:
+                leaderElectionNamespace: {{ .Release.Namespace }}
               certmanager:
+                namespace: {{ .Release.Namespace }}
                 issuer:
                   name: istio-ca-issuer-{{ `{{ printf "%s-%s" .Cluster.metadata.namespace .Cluster.metadata.name | adler32sum }}` }}
               server:

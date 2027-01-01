@@ -12,7 +12,7 @@ data:
     kind: Namespace
     apiVersion: v1
     metadata:
-      name: istio-system
+      name: {{ .Release.Namespace }}
       annotations:
         helm.sh/resource-policy: keep
       labels:

@@ -2,7 +2,7 @@ apiVersion: security.istio.io/v1
 kind: PeerAuthentication
 metadata:
   name: mtls
-  namespace: istio-system
+  namespace: {{ .Release.Namespace }}
   annotations:
     helm.sh/hook: post-install
 spec:
