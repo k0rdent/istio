@@ -11,8 +11,15 @@ Follow the steps from the [dev.md](./dev.md) to deploy Istio to both the managem
 ```yaml
 global:
   caAddress: cert-manager-istio-csr.<YOUR_NAMESPACE>.svc:443
+  istioNamespace: <YOUR_NAMESPACE>
 cert-manager-istio-csr:
   app:
+    istio:
+      namespace: <YOUR_NAMESPACE>
+    certmanager:
+      namespace: <YOUR_NAMESPACE>
+    controller:
+      leaderElectionNamespace: <YOUR_NAMESPACE>
     tls:
       certificateDNSNames:
         - cert-manager-istio-csr.<YOUR_NAMESPACE>.svc

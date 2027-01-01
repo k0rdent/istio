@@ -55,6 +55,7 @@ spec:
         command:
         - "/operator"
         args:
+        - "--istio-namespace={{ .Release.Namespace }}"
         - "--management-cluster-name={{ $.Values.managementCluster.name }}"
         - {{ printf "--intermediate-ca-duration=%dh" (int .Values.intermediateCA.durationHours) | quote }}
         - {{ printf "--intermediate-ca-renew-before=%dh" (int .Values.intermediateCA.renewBeforeHours) | quote }}

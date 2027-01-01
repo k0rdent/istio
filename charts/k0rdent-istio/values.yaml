@@ -55,13 +55,13 @@ gateway:
   # -- Version of Istio Gateway to deploy
   version: 1.25.5
 
-  # -- Gateway resource configuration to be deployed. Can be disabled by setting `gateway.resource` to `null` or an empty value
+  # -- Gateway resource configuration to be deployed. Can be disabled by setting `gateway.resource` to `null` or an empty value.
+  # Created in the release namespace unless `metadata.namespace` is set.
   resource:
     apiVersion: networking.istio.io/v1
     kind: Gateway
     metadata:
       name: network-gateway
-      namespace: istio-system
     spec:
       selector:
         istio: eastwestgateway
